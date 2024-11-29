@@ -1,0 +1,130 @@
+from fastapi import APIRouter, File, UploadFile, HTTPException
+from app.utils.helpers import save_file, convert_pdf_page_to_image, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file
+from typing import Dict, List
+import shutil
+import os
+import re
+
+router = APIRouter()
+
+async def delete_file(file_path: str):
+    """Helper function to delete a file after processing"""
+    try:
+        os.remove(file_path)
+    except Exception as e:
+        print(f"Failed to delete file {file_path}: {e}")
+
+@router.post("/invoice")
+async def process_invoice(file: UploadFile = File(...)):
+    # Validate the file type
+    if file.content_type not in ["application/pdf", "image/jpeg", "image/png"]:
+        raise HTTPException(status_code=400, detail="Invalid file type. Only PDF or image files are accepted.")
+    
+    # Save the uploaded file
+    try:
+        file_path = await save_file(file, "uploads/invoice")
+        
+        # Process the file based on its type (PDF or image)
+        result = process_invoice_file(file_path, file.content_type)
+
+        # Clean up the uploaded file after processing
+        await delete_file(file_path)
+        
+        return result
+
+    except Exception as e:
+        await delete_file(file_path)  # Ensure the file is deleted in case of an error
+        raise HTTPException(status_code=500, detail=f"Error processing the invoice: {str(e)}")
+
+
+@router.post("/aadhar")
+async def process_aadhar(file: UploadFile = File(...)):
+    if file.content_type not in ["application/pdf", "image/jpeg", "image/png"]:
+        raise HTTPException(status_code=400, detail="Invalid file type. Only PDF or image files are accepted.")
+    # Save the uploaded file
+    file_path = await save_file(file, "uploads/aadhar")
+    
+    try:
+        # If PDF, convert to image for further processing
+        if file.content_type == "application/pdf":
+            image_path = convert_pdf_page_to_image(file_path, "app/uploads/aadhar/images", page_number=0)
+            extracted_fields = process_image(image_path)
+        else:
+            # If image, process directly
+            extracted_fields = process_image(file_path)
+        
+        # Return the processed data
+        return {"message": "Aadhar processed successfully", "extracted_fields": extracted_fields}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to process Aadhar: {e}")
+    finally:
+        # Ensure the file is deleted after processing
+        await delete_file(file_path)
+
+
+@router.post("/pan")
+async def process_pan(file: UploadFile = File(...)):
+    # Step 1: Validate file type
+    if file.content_type not in ["application/pdf", "image/jpeg", "image/png"]:
+        raise HTTPException(status_code=400, detail="Invalid file type. Only PDF or image files are accepted.")
+    
+    # Step 2: Save the uploaded file
+    file_path = await save_file(file, "uploads/pan")
+    
+    try:
+        # Step 3: If image, process and extract PAN data
+        if file.content_type in ["image/jpeg", "image/png"]:
+            extracted_data = await process_pan_image(file_path)
+
+            # Step 4: Prepare processed data
+            processed_data = []
+            for item in extracted_data:
+                label = item["label"]
+                text = item["text"].strip()
+
+                # Apply regex cleaning for specific fields
+                if label.lower() == "name":
+                    text = re.sub(r"[^A-Za-z\s]", "", text).strip().upper()
+                elif label.lower() == "father's name":
+                    text = re.sub(r"[^A-Za-z\s]", "", text).strip().upper()
+                else:
+                    text = text
+
+                processed_data.append({
+                    "label": label,
+                    "confidence": item.get("confidence", 0.0),
+                    "text": text
+                })
+
+            return {
+                "message": "PAN processed successfully",
+                "data": processed_data
+            }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to process PAN image: {e}")
+    finally:
+        # Ensure the file is deleted after processing
+        await delete_file(file_path)
+
+
+@router.post("/parse_form16")
+async def parse_form16_endpoint(file: UploadFile = File(...)) -> dict:
+    # Save the uploaded file to the server
+    upload_dir = './uploads/'
+    os.makedirs(upload_dir, exist_ok=True)
+    file_path = os.path.join(upload_dir, file.filename)
+    
+    with open(file_path, "wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    # Parse the Form 16 PDF
+    try:
+        parsed_data = parse_form16(file_path)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to parse Form 16 PDF: {e}")
+    finally:
+        # Clean up the uploaded file after processing
+        await delete_file(file_path)
+
+    # Return the parsed data as JSON
+    return parsed_data

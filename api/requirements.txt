@@ -1,0 +1,15 @@
+aiofiles==23.1.0
+fastapi==0.95.1
+git+https://github.com/INF800/form16-parser.git@e83ddad7e18b31f04cb454b3eea5b837ddb0a374#egg=form16_parser
+numpy
+opencv-python==4.7.0.72
+pillow==9.4.0
+pytesseract==0.3.13
+PyPDF2==2.11.1
+redis==4.6.0
+ultralytics==8.0.51
+python-multipart==0.0.5
+torchvision
+ultralyticsplus
+tesseract-ocr
+libtesseract-dev
