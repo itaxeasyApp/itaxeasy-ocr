@@ -12,7 +12,6 @@ python-multipart
 torchvision
 ultralyticsplus
 tesseract-ocr
-libtesseract-dev
 torch
 yolov5
 uvicorn
