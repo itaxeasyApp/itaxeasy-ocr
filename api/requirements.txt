@@ -11,7 +11,7 @@ ultralytics
 python-multipart
 torchvision
 ultralyticsplus
-tesseract-ocr
 torch
 yolov5
 uvicorn
+gunicorn

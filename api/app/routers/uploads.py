@@ -1,5 +1,5 @@
 from fastapi import APIRouter, File, UploadFile, HTTPException
-from app.utils.helpers import save_file, convert_pdf_page_to_image, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file
+from app.utils.helpers import save_file, convert_pdf_page_to_image, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file,process_dl_image
 from typing import Dict, List
 import shutil
 import os
@@ -128,3 +128,51 @@ async def parse_form16_endpoint(file: UploadFile = File(...)) -> dict:
 
     # Return the parsed data as JSON
     return parsed_data
+
+@router.get("/")
+async def home():
+    """Default route for health check or basic info."""
+    return {"message": "Welcome to the OCR API!"}
+
+@router.post("/driving_licence")
+async def process_driving_licence(file: UploadFile = File(...)):
+    """Process a Driving Licence file (PDF or image) and extract relevant fields."""
+    if file.content_type not in ["application/pdf", "image/jpeg", "image/png"]:
+        raise HTTPException(status_code=400, detail="Invalid file type. Only PDF or image files are accepted.")
+
+    file_path = await save_file(file, "uploads/driving_licence")
+    print(file)
+    try:
+        if file.content_type == "application/pdf":
+
+            image_path = convert_pdf_page_to_image(file_path, "uploads/driving_licence", page_number=0)
+            extracted_fields = process_dl_image(image_path)
+        else:
+
+            extracted_fields = process_dl_image(file_path)
+
+        cleaned_data = []
+        for field in extracted_fields:
+            label = field["label"]
+            text = field["text"].strip()
+
+            if label.lower() in ["name", "father's name"]:
+                text = re.sub(r"[^A-Za-z\s]", "", text).strip().upper()
+            elif label.lower() == "licence number":
+                text = re.sub(r"[^A-Z0-9]", "", text).strip().upper()
+            elif label.lower() == "date of birth":
+                text = re.sub(r"[^0-9/-]", "", text).strip()
+
+            cleaned_data.append({
+                "label": label,
+                "confidence": field.get("confidence", 0.0),
+                "text": text
+            })
+
+        return {"message": "Driving Licence processed successfully", "data": cleaned_data}
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to process Driving Licence: {e}")
+    finally:
+
+        await delete_file(file_path)

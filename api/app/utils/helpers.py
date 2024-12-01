@@ -10,6 +10,7 @@ import re
 from ultralytics import YOLO
 from form16_parser import build_parser
 import torch
+import json
 pytesseract.tesseract_cmd = r'/usr/bin/tesseract'
 # FastAPI app initialization
 app = FastAPI()
@@ -278,6 +279,7 @@ def process_invoice_file(file_path, file_type):
 
     except Exception as e:
         return {"message": "Failed to process invoice", "error": str(e)}
+
 async def delete_file(file_path: str):
     """Helper function to delete a file after processing."""
     try:
@@ -288,3 +290,70 @@ async def delete_file(file_path: str):
             print(f"File not found: {file_path}")
     except Exception as e:
         print(f"Error deleting file {file_path}: {e}")
+
+def process_dl_image(file_path):
+    # Load the image
+    image = cv2.imread(file_path)
+
+    # Deskew the image based on readability
+    image = deskew_by_readability(image)
+
+    # Perform OCR on the full image
+    custom_config = r'--psm 6'
+    ocr_text = pytesseract.image_to_string(image, config=custom_config)
+
+    # Extract fields from the full image OCR text
+    extracted_fields = extract_fields_with_labels(ocr_text)
+
+    # Load YOLO model
+    model = YOLO('yolov8n.pt')  # Load your specific YOLO model here
+
+    # Perform YOLO detection
+    results = model.predict(image, conf=0.25)  # Set the confidence threshold
+
+    # Process YOLO results and extract OCR text from detected regions
+    box_data = []
+    for result in results:
+        for box in result.boxes:
+            x1, y1, x2, y2 = map(int, box.xyxy[0][:4])  # Extract bounding box coordinates
+
+            # Crop the detected region
+            roi = image[y1:y2, x1:x2]
+
+            # Perform OCR on the cropped region
+            ocr_text_box = pytesseract.image_to_string(roi, config=custom_config)
+
+            # Extract fields from the detected region
+            extracted_box_fields = extract_fields_with_labels(ocr_text_box)
+            box_data.append({
+                "box_coordinates": [x1, y1, x2, y2],
+                "extracted_fields": extracted_box_fields
+            })
+
+    # Combine full-image results and YOLO box results
+    result_json = {
+        "full_image_extracted_fields": extracted_fields,
+        "detected_boxes": box_data
+    }
+    print(result_json)
+    return json.dumps(result_json, indent=4)
+
+def extract_fields_with_labels(ocr_text):
+    regex_patterns = {
+        "License Number": r'REGN\s*\.?\s*NO\s*[:\-]?\s*([A-Z0-9]{2,15})',
+        "Name": r'NAME\s*[:\-]?\s*([A-Za-z\s]+)',
+        "Address": r'ADDRESS\s*[:\-]?\s*([A-Za-z0-9\s,.-]+)',
+        "Model": r'MODEL\s*[:\-]?\s*([A-Za-z0-9\s]+)',
+        "Fuel Type": r'FUEL\s*[:\-]?\s*([A-Za-z]+)',
+        "Registration Validity": r'REG\s*UPTO\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})',
+        "Tax Validity": r'TAX\s*UPTO\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})',
+        "Chassis Number": r'CH\s*NO\s*[:\-]?\s*([A-Z0-9]+)',
+        "Engine Number": r'ENO\s*[:\-]?\s*([A-Z0-9]+)',
+        "Registration Date": r'REGN\s*DT\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})',
+        "Vehicle Color": r'COLOUR\s*[:\-]?\s*([A-Za-z\s]+)',
+        "Manufacturer": r'MFR\s*[:\-]?\s*([A-Za-z0-9\s]+)',
+        "Seating Capacity": r'SEATING\s*C\s*[:\-]?\s*(\d+)',
+    }
+
+    extracted_info = {label: re.findall(pattern, ocr_text) for label, pattern in regex_patterns.items()}
+    return {key: values[0] if values else "Not Found" for key, values in extracted_info.items()}
