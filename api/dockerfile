@@ -1,0 +1,26 @@
+# Use a lightweight Python base image
+FROM python:3.11-slim AS base
+
+# Set the working directory
+WORKDIR /app
+
+# Install system dependencies (Tesseract, etc.)
+RUN apt-get update && apt-get install -y \
+    tesseract-ocr tesseract-ocr-eng git libgl1 gcc make && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Copy requirements and install Python dependencies
+COPY requirements.txt .
+RUN pip install --upgrade pip && pip install --no-cache-dir -r requirements.txt
+
+# Copy the application code into the container
+COPY /app/ .
+
+# Set environment variables for Tesseract OCR
+ENV TESSDATA_PREFIX=/usr/share/tesseract-ocr
+
+# Expose the application port (optional for testing)
+EXPOSE 8000
+
+# Command to run the FastAPI app using uvicorn
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
