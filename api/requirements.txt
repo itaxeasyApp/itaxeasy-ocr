@@ -5,7 +5,8 @@ numpy
 opencv-python
 pillow
 pytesseract
-PyPDF2
+PYPDF2
+pdf2image
 redis
 ultralytics
 python-multipart
@@ -15,3 +16,4 @@ torch
 yolov5
 uvicorn
 gunicorn
+mangum

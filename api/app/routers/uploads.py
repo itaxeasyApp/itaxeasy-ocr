@@ -142,34 +142,17 @@ async def process_driving_licence(file: UploadFile = File(...)):
 
     file_path = await save_file(file, "uploads/driving_licence")
     print(file)
+    
     try:
         if file.content_type == "application/pdf":
-
+            # Convert the first page of the PDF to an image
             image_path = convert_pdf_page_to_image(file_path, "uploads/driving_licence", page_number=0)
             extracted_fields = process_dl_image(image_path)
         else:
-
             extracted_fields = process_dl_image(file_path)
 
-        cleaned_data = []
-        for field in extracted_fields:
-            label = field["label"]
-            text = field["text"].strip()
-
-            if label.lower() in ["name", "father's name"]:
-                text = re.sub(r"[^A-Za-z\s]", "", text).strip().upper()
-            elif label.lower() == "licence number":
-                text = re.sub(r"[^A-Z0-9]", "", text).strip().upper()
-            elif label.lower() == "date of birth":
-                text = re.sub(r"[^0-9/-]", "", text).strip()
-
-            cleaned_data.append({
-                "label": label,
-                "confidence": field.get("confidence", 0.0),
-                "text": text
-            })
-
-        return {"message": "Driving Licence processed successfully", "data": cleaned_data}
+        # Return the extracted fields directly
+        return {"message": "Driving Licence processed successfully", "data": extracted_fields}
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to process Driving Licence: {e}")

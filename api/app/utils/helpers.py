@@ -11,7 +11,7 @@ from ultralytics import YOLO
 from form16_parser import build_parser
 import torch
 import json
-pytesseract.tesseract_cmd = r'/usr/bin/tesseract'
+pytesseract.tesseract_cmd = r'"/usr/bin/tesseract"'
 # FastAPI app initialization
 app = FastAPI()
 print(YOLO)
@@ -178,10 +178,10 @@ def extract_fields(ocr_text: str) -> Dict[str, List[str]]:
     names = re.findall(name_regex, ocr_text)
 
     return {
-        "Aadhar Numbers": aadhar_numbers,
-        "Date of Birth": dob,
-        "Gender": gender,
-        "Mobile Numbers": mobile_numbers,
+        "Aadhar Numbers": aadhar_numbers[0],
+        "Date of Birth": dob[0],
+        "Gender": gender[0],
+        "Mobile Numbers": mobile_numbers[0],
         "Names": names
     }
 
