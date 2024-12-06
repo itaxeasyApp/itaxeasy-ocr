@@ -11,7 +11,7 @@ from ultralytics import YOLO
 from form16_parser import build_parser
 import torch
 import json
-pytesseract.tesseract_cmd = r'"/usr/share/tesseract-ocr"'
+pytesseract.pytesseract.tesseract_cmd = '/usr/bin/tesseract'
 # FastAPI app initialization
 app = FastAPI()
 print(YOLO)

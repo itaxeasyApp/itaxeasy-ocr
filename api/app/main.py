@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from routers import uploads
+from app.routers import uploads
 import logging
 
 logging.basicConfig(level=logging.INFO)
