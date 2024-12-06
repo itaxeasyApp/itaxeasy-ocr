@@ -1,5 +1,5 @@
 from fastapi import APIRouter, File, UploadFile, HTTPException
-from app.utils.helpers import save_file, convert_pdf_page_to_image, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file,process_dl_image
+from app.utils.helpers import save_file, convert_pdf_page_to_image, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file,process_dl_image,process_bank_statement,pdf_gst_extraction
 from typing import Dict, List
 import shutil
 import os
@@ -157,5 +157,49 @@ async def process_driving_licence(file: UploadFile = File(...)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to process Driving Licence: {e}")
     finally:
-
         await delete_file(file_path)
+
+@router.post("/process-bank-statement")
+async def process_bank_statement(file: UploadFile = File(...)):
+    try:
+        # Save the uploaded file to a temporary location
+        upload_dir = './uploads/'
+        os.makedirs(upload_dir, exist_ok=True)
+        file_path = os.path.join(upload_dir, file.filename)
+
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        # Call the function to process the bank statement
+        result = process_bank_statement(file_path,num_rows=3)
+
+        return result  # Return the result as JSON
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        await delete_file(file_path)
+
+@router.post("/process-gst")
+async def process_gst_route(file: UploadFile = File(...)):
+    try:
+        # Save the uploaded file to a temporary location
+        upload_dir = './uploads/gst_files/'  # Folder where the files will be saved
+        os.makedirs(upload_dir, exist_ok=True)
+        file_path = os.path.join(upload_dir, file.filename)
+
+        # Save the file temporarily
+        with open(file_path, "wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        # Call the process_gst function to process the file
+        result = pdf_gst_extraction(file_path)  # Call your process_gst function to process the uploaded file
+
+        # Delete the file after processing
+        os.remove(file_path)
+
+        # Return the result from the process_gst function
+        return result
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to process GST document: {str(e)}")

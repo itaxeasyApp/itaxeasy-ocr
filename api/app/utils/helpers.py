@@ -11,7 +11,6 @@ from ultralytics import YOLO
 from form16_parser import build_parser
 import torch
 import json
-pytesseract.pytesseract.tesseract_cmd = '/usr/bin/tesseract'
 # FastAPI app initialization
 app = FastAPI()
 print(YOLO)
@@ -230,56 +229,110 @@ def parse_form16(file_path: str) -> dict:
     parsed_data = parser.parse(file_path, return_output=True)
     return parsed_data
 
+def split_image_into_sections(image, rows=3, columns=1):
+    width, height = image.size
+    
+    # Calculate the width and height of each section
+    section_width = width // columns
+    section_height = height // rows
+    
+    ocr_results = []
+    
+    # Loop through each row and column to crop the image and apply OCR
+    for row in range(rows):
+        for col in range(columns):
+            # Define the bounding box for cropping (left, top, right, bottom)
+            left = col * section_width
+            top = row * section_height
+            right = (col + 1) * section_width
+            bottom = (row + 1) * section_height
+
+            # Crop the image
+            cropped_image = image.crop((left, top, right, bottom))
+
+            # Apply OCR to the cropped image
+            text = pytesseract.image_to_string(cropped_image)
+
+            # Store the OCR result
+            ocr_results.append({'section': f'Row {row + 1}, Col {col + 1}', 'text': text.strip()})
+    
+    return ocr_results
+
 def process_invoice_file(file_path, file_type):
     try:
-        extracted_text = ""
+        extracted_data = []  # To store final extracted data
 
         if file_type == "application/pdf":
             # Convert PDF to images (one image per page)
             pages = convert_from_path(file_path, 300)  # 300 DPI for better OCR quality
             
-            # Process only the first page
-            first_page = pages[0]  # Get the first page of the PDF
-            
-            # Convert the first page to OpenCV format
-            first_page_cv = cv2.cvtColor(np.array(first_page), cv2.COLOR_RGB2BGR)
-            
-            # Perform OCR using pytesseract on the first page
-            extracted_text = pytesseract.image_to_string(first_page_cv)
-
+            # Process each page separately
+            for page_num, page in enumerate(pages):
+                print(f"Processing page {page_num + 1}...")
+                
+                # Split the page into sections (if applicable, use your split logic)
+                page_ocr_results = split_image_into_sections(page, rows=3, columns=1)
+                
+                # Extract relevant text and filter by regex
+                page_extracted_data = {}
+                for section in page_ocr_results:
+                    # Extract fields based on regex patterns
+                    for key, pattern in patterns.items():
+                        match = re.search(pattern, section['text'])
+                        if match:
+                            page_extracted_data[key] = match.group(1).strip()
+                
+                if page_extracted_data:  # If any relevant data is extracted, add to the final output
+                    extracted_data.append({"page": page_num + 1, "extracted_data": page_extracted_data})
+        
         elif file_type in ["image/jpeg", "image/png"]:
             # If the file is an image, use OCR directly
             img = Image.open(file_path)
             img_cv = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
             extracted_text = pytesseract.image_to_string(img_cv)
+            
+            # Process the OCR output for regex matching
+            page_extracted_data = {}
+            for key, pattern in patterns.items():
+                match = re.search(pattern, extracted_text)
+                if match:
+                    page_extracted_data[key] = match.group(1).strip()
+            
+            # Store the extracted data from the image
+            if page_extracted_data:
+                extracted_data.append({"page": 1, "extracted_data": page_extracted_data})
 
         else:
             raise HTTPException(status_code=400, detail="Unsupported file type for processing.")
         
-        # Define regex patterns to extract specific information
-        patterns = {
-            "name": r"(?i)\bname\b.*?([A-Za-z0-9\s]+)\b",
-            "account_type": r"(?i)A/C Type: (\w+)",
-            "address": r"(?i)Address\s*[:,-]?\s*([\w\s,]+)",
-            "account_number": r"(?i)A/C No: (\d+)",
-            "ifsc_code": r"(?i)IFSC Code: (\w+)",
-            "transaction_period": r"(?i)Transaction Period: (\d{2}/\d{2}/\d{4}) To (\d{2}/\d{2}/\d{4})",
-            "cust_id": r"(?i)Cust ID: (\d+)",
-        }
+        # If no extracted data, return a message stating no relevant data found
+        if not extracted_data:
+            return {"message": "No relevant data found in the file."}
 
-        # Extract matching information using regex
-        extracted_data = {}
-        for key, pattern in patterns.items():
-            match = re.search(pattern, extracted_text)
-            if match:
-                extracted_data[key] = match.group(1).strip()  # Use group(1) to capture the matched text
-        print(extracted_data)
         # Return the extracted data
         return {"message": "Invoice processed successfully", "data": extracted_data}
 
     except Exception as e:
         return {"message": "Failed to process invoice", "error": str(e)}
 
+# Define regex patterns to extract specific information (for demonstration)
+patterns = {
+        'IRN': r'IRN\s*:\s*([\w-]+)',
+        'Ack No': r'Ack No\.\s*:\s*(\d+)',
+        'Ack Date': r'Ack Date\s*:\s*([\w-]+)',
+        'Invoice No': r'Invoice No\.\s*([\w/-]+)',
+        'e-Way Bill No': r'e-Way Bill No\.\s*([\w/-]+)',
+        'Seller Name': r'^[A-Z\s]+(?=\sInvoice No)',
+        'Seller Address': r'^[A-Z\s,]+(?=\sMOBILE NO)',
+        'Seller Mobile': r'MOBILE NO\.\s*(\d+)',
+        "Seller gstin": r"GSTIN/UIN\s*[:\-]?\s*([A-Z0-9]{15})",
+        'Seller State': r'State Name\s*:\s*([\w\s]+), Code\s*:\s*(\d+)',
+        'Seller Email': r'E-Mail\s*:\s*([\w@.]+)',
+        'Consignee Name': r'Consignee.*?\s*([A-Z\s]+)\s(?:COLONY)',
+        'Consignee Address': r'COLONY.*?([\w\s]+)',
+        'Consignee GSTIN': r"GSTIN/UIN\s*[:\-]?\s*([A-Z0-9]{15})",
+}
+    
 async def delete_file(file_path: str):
     """Helper function to delete a file after processing."""
     try:
@@ -354,6 +407,122 @@ def extract_fields_with_labels(ocr_text):
         "Manufacturer": r'MFR\s*[:\-]?\s*([A-Za-z0-9\s]+)',
         "Seating Capacity": r'SEATING\s*C\s*[:\-]?\s*(\d+)',
     }
-
     extracted_info = {label: re.findall(pattern, ocr_text) for label, pattern in regex_patterns.items()}
     return {key: values[0] if values else "Not Found" for key, values in extracted_info.items()}
+
+def extract_details_from_text(text):
+    # Remove unnecessary newlines and extra spaces
+    cleaned_text = re.sub(r'\s+', ' ', text.strip())
+
+    # Define flexible regex patterns for GST Registration Certificate
+    patterns = {
+        "GSTIN": r"Registration Number\s*[:\-]?\s*([A-Z0-9]+)",  # Matches GSTIN
+        "Legal Name": r"Legal Name\s*[:\-]?\s*([A-Za-z\s]+)",  # Matches legal name
+        "Trade Name": r"Trade Name, if any\s*[:\-]?\s*([A-Z\s.]+)",  # Matches trade name
+        "Constitution of Business": r"Constitution of Business\s*[:\-]?\s*([A-Za-z\s]+)",  # Matches business type
+        "Principal Place of Business": r"Address of Principal Place of Business\s*[:\-]?\s*(.*?),\s*(\w+),\s*(\w+),\s*(\d+)",  # Matches address details
+        "Date of Liability": r"Date of Liability\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})",  # Matches liability start date
+        "Period of Validity": r"Period of Validity\s*From\s(\d{2}/\d{2}/\d{4})\sTo\s([A-Za-z\s]+)",  # Matches validity period
+        "Type of Registration": r"Type of Registration\s*[:\-]?\s*([A-Za-z]+)",  # Matches type of registration
+        "Approving Authority": r"Particulars of Approving Authority\s*[:\-]?\s*(.*?)(?=Signature)",  # Matches approving authority details
+        "Jurisdictional Office": r"Jurisdictional Office\s*[:\-]?\s*([A-Za-z\s\d\-]+)",  # Matches jurisdictional office
+        "Date of Issue": r"Date of issue of Certificate\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})",  # Matches issue date
+    }
+    # Extract and organize details
+    extracted_details = {}
+    for key, pattern in patterns.items():
+        match = re.search(pattern, cleaned_text)
+        if match:
+            extracted_details[key] = match.group(1) if len(match.groups()) == 1 else match.groups()
+
+    return extracted_details
+
+# Function to apply OCR and extract details from a single PDF
+def pdf_gst_extraction(pdf_path):
+    # Convert PDF to images
+    images = convert_from_path(pdf_path)
+
+    # Apply OCR to each page and extract details
+    ocr_results = []
+    for page_num, image in enumerate(images):
+        print(f"Processing page {page_num + 1}...")
+        text = pytesseract.image_to_string(image)
+
+        # Clean and extract details using regex
+        extracted_details = extract_details_from_text(text)
+
+        # Store results
+        ocr_results.append({
+            'page': page_num + 1,
+            'extracted_details': extracted_details,
+        })
+
+    return ocr_results
+
+def split_image_into_rows(image, num_rows=3):
+    """Split an image into horizontal rows."""
+    height, width = image.shape[:2]
+    row_height = height // num_rows  # Calculate height of each row
+
+    rows = []
+    for i in range(num_rows):
+        y1 = i * row_height
+        y2 = (i + 1) * row_height if i != num_rows - 1 else height  # Ensure last row captures the remainder
+        cropped_row = image[y1:y2, 0:width]
+        rows.append(cropped_row)
+
+    return rows
+
+def process_bank_statement(pdf_path, num_rows=3):
+    try:
+        # Convert PDF to images (one image per page)
+        pages = convert_from_path(pdf_path, 300)  # 300 DPI for better OCR quality
+
+        # Initialize a dictionary to store data for all pages
+        all_extracted_data = {}
+
+        # Process each page
+        for page_num, page in enumerate(pages):
+            # Convert the page to OpenCV format (NumPy array)
+            page_cv = cv2.cvtColor(np.array(page), cv2.COLOR_RGB2BGR)
+
+            # Step 1: Split the page image into rows
+            rows = split_image_into_rows(page_cv, num_rows)
+
+            # Initialize a dictionary to store the extracted data for this page
+            extracted_data_for_page = {}
+
+            # Step 2: Apply OCR to each row
+            for idx, row in enumerate(rows):
+                # Step 3: Perform OCR using pytesseract on each row
+                row_text = pytesseract.image_to_string(row)
+
+                # Use regex patterns to extract specific information from each row
+                patterns = {
+                    "transaction_date": r"(\d{2}-\w{3}-\d{4})",  # e.g., "21-May-2024"
+                    "transaction_reference": r"INF/INFT/[\w/]+",  # e.g., "INF/INFT/0363684"
+                    "withdrawal_amount": r"(\d+\.\d{2})\s*NA\s*-\s*([\d\.,]+)",  # Matches withdrawal amounts
+                    "deposit_amount": r"NA\s*(\d+\.\d{2})\s*-",  # Matches deposit amounts
+                    "balance": r"(\d+\.\d{2})\s*(?=Balance)",  # Matches balance after the word 'Balance'
+                }
+
+                # Step 4: Extract matching information using regex from OCR text
+                row_extracted_data = {}
+                for key, pattern in patterns.items():
+                    match = re.search(pattern, row_text)
+                    if match:
+                        row_extracted_data[key] = match.group(1).strip()  # Use group(1) to capture the matched text
+
+                # Add the row's extracted data to the page's data
+                extracted_data_for_page[f"row_{idx + 1}"] = row_extracted_data
+
+            # Add this page's extracted data to the overall data
+            all_extracted_data[f"page_{page_num + 1}"] = extracted_data_for_page
+
+        # Step 5: Return the extracted data for all pages, excluding raw_text
+        return {"message": "Bank statement processed successfully", "data": all_extracted_data}
+
+    except Exception as e:
+        return {"message": "Failed to process bank statement", "error": str(e)}
+
+
