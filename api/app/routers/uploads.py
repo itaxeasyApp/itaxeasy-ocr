@@ -204,8 +204,3 @@ async def process_gst_route(file: UploadFile = File(...)):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to process GST document: {str(e)}")
-
-@router.post("/process-concent")
-async def process_gst_route(file: UploadFile = File(...)):
-    try:
-        Upload_dir = "./uploads/"
