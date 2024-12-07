@@ -11,6 +11,7 @@ from ultralytics import YOLO
 from form16_parser import build_parser
 import torch
 import json
+
 # FastAPI app initialization
 app = FastAPI()
 print(YOLO)
@@ -177,10 +178,10 @@ def extract_fields(ocr_text: str) -> Dict[str, List[str]]:
     names = re.findall(name_regex, ocr_text)
 
     return {
-        "Aadhar Numbers": aadhar_numbers[0],
-        "Date of Birth": dob[0],
-        "Gender": gender[0],
-        "Mobile Numbers": mobile_numbers[0],
+        "Aadhar Numbers": aadhar_numbers,
+        "Date of Birth": dob,
+        "Gender": gender,
+        "Mobile Numbers": mobile_numbers,
         "Names": names
     }
 
@@ -200,7 +201,7 @@ def process_image(image_path: str) -> Dict[str, List[str]]:
 
     # Use YOLO to detect areas of interest (optional)
     results = model_aadhar.predict(image, conf=0.25)  # Set the confidence threshold as needed
-
+    print(results)
     # Process the bounding boxes detected by YOLO and perform OCR on them
     for result in results:
         for box in result.boxes:
@@ -218,7 +219,7 @@ def process_image(image_path: str) -> Dict[str, List[str]]:
             # Merge the fields extracted from the box with the full image fields
             for key in extracted_fields_box:
                 extracted_fields[key].extend(extracted_fields_box[key])
-
+            print(extract_fields)
     return extracted_fields
 
 # Form 16 parsing function (already defined)
@@ -473,7 +474,7 @@ def split_image_into_rows(image, num_rows=3):
 
     return rows
 
-def process_bank_statement(pdf_path, num_rows=3):
+def process_bank_stat(pdf_path, num_rows=3):
     try:
         # Convert PDF to images (one image per page)
         pages = convert_from_path(pdf_path, 300)  # 300 DPI for better OCR quality

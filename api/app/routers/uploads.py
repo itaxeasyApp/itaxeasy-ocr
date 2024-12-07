@@ -1,5 +1,5 @@
 from fastapi import APIRouter, File, UploadFile, HTTPException
-from app.utils.helpers import save_file, convert_pdf_page_to_image, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file,process_dl_image,process_bank_statement,pdf_gst_extraction
+from app.utils.helpers import save_file, convert_pdf_page_to_image, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file,process_dl_image,process_bank_stat,pdf_gst_extraction
 from typing import Dict, List
 import shutil
 import os
@@ -45,9 +45,10 @@ async def process_aadhar(file: UploadFile = File(...)):
     file_path = await save_file(file, "uploads/aadhar")
     
     try:
+        print(file.content_type)
         # If PDF, convert to image for further processing
         if file.content_type == "application/pdf":
-            image_path = convert_pdf_page_to_image(file_path, "app/uploads/aadhar/images", page_number=0)
+            image_path = convert_pdf_page_to_image(file_path, "uploads/aadhar", page_number=0)
             extracted_fields = process_image(image_path)
         else:
             # If image, process directly
@@ -171,7 +172,7 @@ async def process_bank_statement(file: UploadFile = File(...)):
             shutil.copyfileobj(file.file, buffer)
 
         # Call the function to process the bank statement
-        result = process_bank_statement(file_path,num_rows=3)
+        result = process_bank_stat(file_path,num_rows=3)
 
         return result  # Return the result as JSON
 
@@ -203,3 +204,8 @@ async def process_gst_route(file: UploadFile = File(...)):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to process GST document: {str(e)}")
+
+@router.post("/process-concent")
+async def process_gst_route(file: UploadFile = File(...)):
+    try:
+        Upload_dir = "./uploads/"
