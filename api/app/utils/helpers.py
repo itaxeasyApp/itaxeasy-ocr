@@ -359,53 +359,72 @@ async def delete_file(file_path: str):
         print(f"Error deleting file {file_path}: {e}")
 
 def process_dl_image(file_path):
-    # Load the image
-    image = cv2.imread(file_path)
+    """
+    Process a driving license image file, perform OCR, and extract data from detected regions.
+    """
+    try:
+        # Load the image
+        image = cv2.imread(file_path)
 
-    # Deskew the image based on readability
-    image = deskew_by_readability(image)
+        if image is None:
+            raise ValueError("Failed to load the image. Please check the file path.")
 
-    # Perform OCR on the full image
-    custom_config = r'--psm 6'
-    ocr_text = pytesseract.image_to_string(image, config=custom_config)
+        # Deskew the image based on readability (deskew_by_readability function assumed to exist)
+        image = deskew_by_readability(image)
 
-    # Extract fields from the full image OCR text
-    extracted_fields = extract_fields_with_labels(ocr_text)
+        # Perform OCR on the full image
+        custom_config = r'--psm 6'
+        ocr_text = pytesseract.image_to_string(image, config=custom_config)
 
-    # Load YOLO model
-    model = YOLO('yolov8n.pt')  # Load your specific YOLO model here
+        # Extract fields from the full image OCR text
+        extracted_fields = extract_fields_with_labels(ocr_text)
 
-    # Perform YOLO detection
-    results = model.predict(image, conf=0.25)  # Set the confidence threshold
+        # Load YOLO model
+        model = YOLO('yolov8n.pt')  # Load your specific YOLO model here
 
-    # Process YOLO results and extract OCR text from detected regions
-    box_data = []
-    for result in results:
-        for box in result.boxes:
-            x1, y1, x2, y2 = map(int, box.xyxy[0][:4])  # Extract bounding box coordinates
+        # Perform YOLO detection
+        results = model.predict(image, conf=0.25)  # Set confidence threshold
 
-            # Crop the detected region
-            roi = image[y1:y2, x1:x2]
+        # Process YOLO results and extract OCR text from detected regions
+        detected_boxes_data = []
+        for result in results:
+            for box in result.boxes:
+                x1, y1, x2, y2 = map(int, box.xyxy[0])  # Extract bounding box coordinates
 
-            # Perform OCR on the cropped region
-            ocr_text_box = pytesseract.image_to_string(roi, config=custom_config)
+                # Crop the detected region
+                roi = image[y1:y2, x1:x2]
 
-            # Extract fields from the detected region
-            extracted_box_fields = extract_fields_with_labels(ocr_text_box)
-            box_data.append({
-                "box_coordinates": [x1, y1, x2, y2],
-                "extracted_fields": extracted_box_fields
-            })
+                # Perform OCR on the cropped region
+                ocr_text_box = pytesseract.image_to_string(roi, config=custom_config)
 
-    # Combine full-image results and YOLO box results
-    result_json = {
-        "full_image_extracted_fields": extracted_fields,
-        "detected_boxes": box_data
-    }
-    print(result_json)
-    return json.dumps(result_json, indent=4)
+                # Extract fields from the detected region
+                extracted_box_fields = extract_fields_with_labels(ocr_text_box)
+                detected_boxes_data.append({
+                    "Box Coordinates": [x1, y1, x2, y2],
+                    "Extracted Fields": extracted_box_fields
+                })
+
+        # Format the response
+        response = {
+            "Full Image Fields": extracted_fields,
+            "Detected Boxes": detected_boxes_data
+        }
+
+        # Convert to JSON string for better readability
+        response_json = json.dumps(response, indent=4)
+        print(response_json)
+        return response_json
+
+    except Exception as e:
+        # Handle errors gracefully
+        error_response = {"error": str(e)}
+        print(json.dumps(error_response, indent=4))
+        return json.dumps(error_response)
 
 def extract_fields_with_labels(ocr_text):
+    """
+    Extract fields from OCR text using predefined regex patterns.
+    """
     regex_patterns = {
         "License Number": r'REGN\s*\.?\s*NO\s*[:\-]?\s*([A-Z0-9]{2,15})',
         "Name": r'NAME\s*[:\-]?\s*([A-Za-z\s]+)',
