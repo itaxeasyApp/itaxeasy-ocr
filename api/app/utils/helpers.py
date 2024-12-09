@@ -51,19 +51,29 @@ async def save_file(file, folder: str) -> str:
         await out_file.write(content)
     return file_location
 
-def convert_pdf_page_to_image(pdf_path: str, output_folder: str, page_number: int = 0) -> str:
+def convert_pdf_pages_to_images(pdf_path: str, output_folder: str, start_page: int = 0, end_page: int = None) -> list:
     """
-    Convert a specified PDF page to an image and save it to the output folder.
+    Convert a range of PDF pages to images and save them to the output folder.
     """
+    # Ensure output folder exists
     os.makedirs(output_folder, exist_ok=True)
-    images = convert_from_path(pdf_path, first_page=page_number + 1, last_page=page_number + 1)
-    if not images:
-        raise ValueError(f"No images extracted from page {page_number}")
-    
-    image_path = os.path.join(output_folder, f"page_{page_number + 1}.jpg")
-    images[0].save(image_path, "JPEG")
-    return image_path
 
+    # Default end_page to last page if not specified
+    if end_page is None:
+        end_page = len(convert_from_path(pdf_path))  # Get total number of pages
+    
+    # Convert specified pages to images
+    image_paths = []
+    for page_number in range(start_page, end_page):
+        images = convert_from_path(pdf_path, first_page=page_number + 1, last_page=page_number + 1)
+        if not images:
+            raise ValueError(f"No images extracted from page {page_number + 1}")
+        
+        image_path = os.path.join(output_folder, f"page_{page_number + 1}.jpg")
+        images[0].save(image_path, "JPEG")
+        image_paths.append(image_path)
+
+    return image_paths
 def convert_pdf_to_images(pdf_path: str, output_folder: str) -> List[str]:
     """Convert PDF to images (all pages) and save them."""
     os.makedirs(output_folder, exist_ok=True)
@@ -173,16 +183,19 @@ def extract_fields(ocr_text: str) -> Dict[str, List[str]]:
     mobile_regex = r'\b\d{10}\b'
     mobile_numbers = re.findall(mobile_regex, ocr_text)
 
+    address_pattern = r'(?:Address\s*:\s*)?([\w\s,/-]+)\n([\w\s,/-]+)\n([\w\s,/-]+)\n?PIN\s*[:.-]?\s*(\d{6})'
+    address = re.findall(address_pattern, ocr_text)
     # Regex for Name (Assuming name is in "First Last" format)
     name_regex = r'\b([A-Z][a-z]+(?: [A-Z][a-z]+)?)\b'
     names = re.findall(name_regex, ocr_text)
-
+    print(address)
     return {
         "Aadhar Numbers": aadhar_numbers,
         "Date of Birth": dob,
         "Gender": gender,
         "Mobile Numbers": mobile_numbers,
-        "Names": names
+        "Names": names,
+        "address":address
     }
 
 # Function to process uploaded image and extract Aadhar fields
@@ -501,10 +514,11 @@ def process_bank_stat(pdf_path, num_rows=3):
                 # Use regex patterns to extract specific information from each row
                 patterns = {
                     "transaction_date": r"(\d{2}-\w{3}-\d{4})",  # e.g., "21-May-2024"
-                    "transaction_reference": r"INF/INFT/[\w/]+",  # e.g., "INF/INFT/0363684"
+                    "transaction_reference": r"(INF/INFT/[\w/]+)",  # e.g., "INF/INFT/0363684"
                     "withdrawal_amount": r"(\d+\.\d{2})\s*NA\s*-\s*([\d\.,]+)",  # Matches withdrawal amounts
                     "deposit_amount": r"NA\s*(\d+\.\d{2})\s*-",  # Matches deposit amounts
                     "balance": r"(\d+\.\d{2})\s*(?=Balance)",  # Matches balance after the word 'Balance'
+                    "UPI": r"UPI\s*:\s*([\w@.]+)",  # Matches UPI details
                 }
 
                 # Step 4: Extract matching information using regex from OCR text
@@ -512,7 +526,8 @@ def process_bank_stat(pdf_path, num_rows=3):
                 for key, pattern in patterns.items():
                     match = re.search(pattern, row_text)
                     if match:
-                        row_extracted_data[key] = match.group(1).strip()  # Use group(1) to capture the matched text
+                        # Group selection: Use `match.group(1)` or adjust to the specific group number
+                        row_extracted_data[key] = match.group(1).strip()
 
                 # Add the row's extracted data to the page's data
                 extracted_data_for_page[f"row_{idx + 1}"] = row_extracted_data

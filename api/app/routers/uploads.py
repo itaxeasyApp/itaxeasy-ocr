@@ -1,5 +1,5 @@
 from fastapi import APIRouter, File, UploadFile, HTTPException
-from app.utils.helpers import save_file, convert_pdf_page_to_image, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file,process_dl_image,process_bank_stat,pdf_gst_extraction
+from app.utils.helpers import save_file, convert_pdf_pages_to_images, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file,process_dl_image,process_bank_stat,pdf_gst_extraction
 from typing import Dict, List
 import shutil
 import os
@@ -48,7 +48,11 @@ async def process_aadhar(file: UploadFile = File(...)):
         print(file.content_type)
         # If PDF, convert to image for further processing
         if file.content_type == "application/pdf":
-            image_path = convert_pdf_page_to_image(file_path, "uploads/aadhar", page_number=0)
+            image_paths = convert_pdf_pages_to_images(file_path, "uploads/aadhar")
+            for image_path in image_paths:
+                fields = process_image(image_path)  # Process each image page
+                extracted_fields.append(fields)
+
             extracted_fields = process_image(image_path)
         else:
             # If image, process directly
