@@ -11,6 +11,44 @@ from ultralytics import YOLO
 from form16_parser import build_parser
 import torch
 import json
+import torch.serialization as torch_serialization
+from PIL import Image
+
+# Register Ultralytics classes for PyTorch 2.6+ safe deserialization
+try:
+    # Main class referenced by YOLO checkpoints
+    from ultralytics.nn.tasks import DetectionModel as UltralyticsDetectionModel
+    torch_serialization.add_safe_globals([UltralyticsDetectionModel])
+except Exception as _e:
+    print("Warning: could not register Ultralytics DetectionModel for torch safe load:", _e)
+
+# Also allow legacy module paths used by older checkpoints (best-effort)
+try:
+    from ultralytics.yolo.engine.model import YOLO as LegacyYOLO  # type: ignore
+    torch_serialization.add_safe_globals([LegacyYOLO])
+except Exception:
+    pass
+
+# Add a few common torch.nn classes often referenced in YOLO checkpoints
+try:
+    from torch.nn.modules.container import Sequential, ModuleList
+    from torch.nn import Conv2d, BatchNorm2d, SiLU, ReLU, LeakyReLU, Linear
+    torch_serialization.add_safe_globals([
+        Sequential, ModuleList, Conv2d, BatchNorm2d, SiLU, ReLU, LeakyReLU, Linear
+    ])
+except Exception:
+    pass
+
+# Fallback: for legacy checkpoints on PyTorch >=2.6, force weights_only=False
+# SECURITY NOTE: Only enable this if you trust the .pt files in app/utils/models
+try:
+    _orig_torch_load = torch.load
+    def _torch_load_legacy(*args, **kwargs):
+        kwargs.setdefault("weights_only", False)
+        return _orig_torch_load(*args, **kwargs)
+    torch.load = _torch_load_legacy  # type: ignore
+except Exception as _e:
+    print("Warning: could not patch torch.load to weights_only=False:", _e)
 
 # FastAPI app initialization
 app = FastAPI()
