@@ -1,3 +1,6 @@
 myenv
 __pycache__
 dependencies
+
+# Runtime artifact written by helpers.parse_form16 on parse failure.
+form16_errors.log

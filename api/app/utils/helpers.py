@@ -8,7 +8,8 @@ import pytesseract
 import numpy as np
 import re
 from ultralytics import YOLO
-from form16_parser import build_parser
+from form16_parser import build_parser, Parser
+import traceback
 import torch
 import json
 import torch.serialization as torch_serialization
@@ -276,10 +277,500 @@ def process_image(image_path: str) -> Dict[str, List[str]]:
 # Form 16 parsing function (already defined)
 parser = build_parser()
 
+
+# ── Robustness patch for form16-parser ────────────────────────────────────────
+# The library validates a Part-B row by calling len() on column 1 directly, so a
+# Form 16 that contains an empty (None) cell crashes with
+# "object of type 'NoneType' has no len()". Reapply the library's own logic with
+# a None guard so such rows are simply treated as invalid instead of crashing.
+def _safe_is_valid_part_b_row(row):
+    query = row[1] if len(row) > 1 and row[1] is not None else ""
+    if len(query) > 100:
+        query = query[:3]
+    if query == "":
+        query = "__".join(
+            str(c).lower().replace("\n", "").replace(" ", "")
+            for c in row[1:]
+            if c is not None
+        )
+    return query in Parser.VALID_ROW_QUERIES_PARTB
+
+
+Parser.is_valid_part_b_row = staticmethod(_safe_is_valid_part_b_row)
+
+
+# ── Sanitize table cells at the source ────────────────────────────────────────
+# PyMuPDF can emit empty cells as None, and the parser calls len()/string ops on
+# cells directly (row[1], cell.replace(...), etc.). Coerce None/NaN cells to ""
+# when a Table's dataframe is set, so anomalous empty cells behave like the
+# ordinary empty ("") cells the parser already handles — this removes the whole
+# "object of type 'NoneType' has no len()" class of crashes at one chokepoint.
+import pandas as _pd
+from form16_parser.table import Table as _Table
+
+_dataframe_prop = _Table.dataframe
+
+
+def _safe_dataframe_setter(self, new_dataframe):
+    if isinstance(new_dataframe, _pd.DataFrame):
+        self._dataframe = new_dataframe.where(_pd.notna(new_dataframe), "")
+    else:
+        raise ValueError("Data must be a pandas DataFrame")
+
+
+_Table.dataframe = property(_dataframe_prop.fget, _safe_dataframe_setter)
+
+
+# ── OCR-based Form 16 extractor (robust fallback) ─────────────────────────────
+# form16_parser reads the PDF's embedded table structure by fixed positions, so
+# it breaks on merged / re-saved / scanned Form 16s. This extractor instead
+# renders each page and runs Tesseract (the same OCR path used for PAN, GST and
+# bank statements), then pulls the standard TRACES Form 16 fields out of the
+# text. It is unaffected by how the PDF was saved. Returns flat snake_case keys
+# that the API normalizer already understands.
+
+# Matches a rupee amount incl. common OCR quirks: "836797 .00", "1,195,534.00".
+_F16_AMT = r'([0-9][0-9,]*\s*\.\s*[0-9]{2})'
+
+
+def _f16_to_amount(raw):
+    if raw is None:
+        return None
+    try:
+        return float(str(raw).replace(" ", "").replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _f16_amounts_after(text, label, count=1):
+    """Up to `count` amounts appearing after `label` on the SAME line.
+
+    Amounts require a decimal ("\\.dd"), so digits inside the label text itself
+    (e.g. "17(1)", "(13+15+16-14)") are skipped rather than mis-captured.
+    """
+    pattern = label + r'[^\n]*?' + (r'[^\n]*?'.join([_F16_AMT] * count))
+    m = re.search(pattern, text, re.IGNORECASE)
+    if not m:
+        return [None] * count
+    return [_f16_to_amount(g) for g in m.groups()]
+
+
+def _f16_amount_after(text, label):
+    return _f16_amounts_after(text, label, 1)[0]
+
+
+def _f16_line_text(words):
+    # words are (text, left, top, right) tuples; join the TEXT, ordered left→right.
+    return " ".join(w[0] for w in sorted(words, key=lambda w: w[1])).strip()
+
+
+def _f16_phone(text):
+    """Best-effort contact number: an Indian +(91) landline or a 10-digit mobile."""
+    m = re.search(r'(\+?\(?\s*91\s*\)?[\s-]?\d{2,4}[\s-]?\d{6,8})', text)
+    if m:
+        return re.sub(r'\s+', '', m.group(1))
+    m = re.search(r'(?<!\d)([6-9]\d{9})(?!\d)', text)
+    return m.group(1) if m else None
+
+
+def _f16_extract_parties(img):
+    """Return (employer_name, employer_address, employee_name, employee_address)
+    from the two-column identity block on page 1. Best-effort — returns all-None if
+    anything goes wrong (name extraction must never break the whole parse).
+    """
+    try:
+        return _f16_extract_parties_impl(img)
+    except Exception:
+        return None, None, None, None
+
+
+def _f16_extract_parties_impl(img):
+    from pytesseract import Output
+    d = pytesseract.image_to_data(img, output_type=Output.DICT)
+    words = [
+        (d["text"][i].strip(), d["left"][i], d["top"][i], d["left"][i] + d["width"][i])
+        for i in range(len(d["text"])) if d["text"][i].strip()
+    ]
+
+    # The two "Name and address of the …" headers anchor the column x-range.
+    name_words = [(x, y) for (t, x, y, r) in words if t.lower() == "name"]
+    if len(name_words) < 2:
+        return None, None, None, None
+    lo = min(x for x, y in name_words)
+    hi = max(x for x, y in name_words)
+    header_top = min(y for x, y in name_words if x == hi)
+    # Block ends at the "…PAN of the Deductor" row.
+    deductor_tops = [y for (t, x, y, r) in words if t.lower().startswith("deductor") and y > header_top]
+    end_top = min(deductor_tops, default=header_top + 500)
+
+    band = [w for w in words if header_top < w[2] < end_top]
+    if not band:
+        return None, None, None, None
+
+    # Column boundary = middle of the WIDEST horizontal gutter between the columns.
+    # This is robust to wide address lines, unlike a fixed offset from the header.
+    spans = sorted((w[1], w[3]) for w in band)
+    boundary = (lo + hi) / 2
+    best_gap = 0
+    cover = spans[0][1]
+    for l, r in spans[1:]:
+        mid = (cover + l) / 2
+        if l - cover > best_gap and lo < mid < hi:
+            best_gap = l - cover
+            boundary = mid
+        cover = max(cover, r)
+
+    # Cluster band words into visual rows, split each row at the boundary.
+    band.sort(key=lambda w: w[2])
+    rows = []
+    for w in band:
+        if rows and abs(w[2] - rows[-1][0]) <= 14:
+            rows[-1][1].append(w)
+        else:
+            rows.append([w[2], [w]])
+
+    employer_lines, employee_lines = [], []
+    for _, row_words in rows:
+        left = [w for w in row_words if w[1] < boundary]
+        right = [w for w in row_words if w[1] >= boundary]
+        if left:
+            employer_lines.append(_f16_line_text(left))
+        if right:
+            employee_lines.append(_f16_line_text(right))
+
+    def norm(s):
+        return re.sub(r'[^a-z0-9]', '', s.lower())
+
+    def name_and_address(lines):
+        lines = [ln for ln in lines if len(ln) >= 3]
+        if not lines:
+            return None, None
+        name = lines[0]
+        name_key = norm(name)
+        addr = []
+        for ln in lines[1:]:
+            low = ln.lower()
+            # Drop contact/label rows and the repeated name line.
+            if any(b in low for b in ("pan of", "reference no", "payment order", "tan of", "@")):
+                continue
+            ln = re.sub(r'\+?\(?\s*91\s*\)?[\s-]?\d{2,4}[\s-]?\d{6,8}', '', ln)  # strip phone
+            ln = ln.strip(" ,-")
+            if not ln or (name_key and name_key in norm(ln)):
+                continue
+            addr.append(ln)
+        return name, (", ".join(addr) or None)
+
+    emp_name, emp_addr = name_and_address(employer_lines)
+    eme_name, eme_addr = name_and_address(employee_lines)
+    return emp_name, emp_addr, eme_name, eme_addr
+
+
+def parse_form16_ocr(file_path: str) -> dict:
+    """OCR + regex extraction of a Form 16 (robust to merged/re-saved/scanned PDFs)."""
+    pages = convert_from_path(file_path, 300)  # 300 DPI for reliable OCR
+    text = "\n".join(pytesseract.image_to_string(pg) for pg in pages)
+
+    def find(*patterns):
+        for p in patterns:
+            m = re.search(p, text, re.IGNORECASE)
+            if m:
+                return m.group(1).strip()
+        return None
+
+    # Identity
+    assessment_year = find(r'Assessment Year\s*:?\s*(\d{4}\s*-\s*\d{2,4})')
+    if assessment_year:
+        assessment_year = re.sub(r'\s+', '', assessment_year)
+    employee_pan = find(
+        r'PAN of (?:the )?Employee[^A-Z0-9\n]*([A-Z]{5}[0-9]{4}[A-Z])',
+        r'\b([A-Z]{5}[0-9]{4}[A-Z])\b',  # fallback: any valid PAN in the text
+    )
+    tan = find(
+        r'TAN of (?:Employer|the Deductor)[^A-Z0-9\n]*([A-Z]{4}[0-9]{5}[A-Z])',
+        r'\b([A-Z]{4}[0-9]{5}[A-Z])\b',
+    )
+
+    # Employer PAN via the deductor/TAN/employee-PAN triplet line
+    # ("PANNOTREQD  DELO03601D  BPGPK0031K"). The deductor PAN may be a real PAN or
+    # a placeholder like PANNOTREQD / PANNOTAVBL for government deductors.
+    employer_pan = None
+    triplet = re.search(
+        r'\b(PANNOT[A-Z]+|[A-Z]{5}[0-9]{4}[A-Z])\s+([A-Z]{4}[0-9]{5}[A-Z])\s+([A-Z]{5}[0-9]{4}[A-Z])\b',
+        text,
+    )
+    if triplet:
+        employer_pan = triplet.group(1)
+        tan = tan or triplet.group(2)
+        employee_pan = employee_pan or triplet.group(3)
+    if not employer_pan:
+        employer_pan = find(r'PAN of the Deductor[^A-Z0-9\n]*([A-Z]{5}[0-9]{4}[A-Z]|PANNOT[A-Z]+)')
+
+    # Employer / employee name + address (two-column block on page 1, split by word
+    # position), and a contact number.
+    employer_name, employer_address, employee_name, employee_address = _f16_extract_parties(pages[0])
+    phone = _f16_phone(text)
+
+    # Salary. Combine current-employer 17(1) with any other-employer salary so
+    # gross stays consistent with "income chargeable" (gross − standard ded.).
+    gross_17_1 = _f16_amount_after(text, r'Salary as per provisions contained in section')
+    salary_other = _f16_amount_after(text, r'salary received from other employer')
+    gross_salary = (gross_17_1 + (salary_other or 0)) if gross_17_1 is not None else None
+    standard_deduction = _f16_amount_after(text, r'Standard deduction under section')
+    income_chargeable = _f16_amount_after(text, r'Income chargeable under the head')
+    gross_total_income = _f16_amount_after(text, r'Gross total income')
+
+    # Chapter VI-A deductions — the "deductible amount" is the last number on the line.
+    section_80c = _f16_amounts_after(text, r'Total deduction under section 80C', 2)[-1]
+    section_80d = _f16_amounts_after(text, r'health insurance premia under section', 2)[-1]
+    section_80ccd1b = _f16_amounts_after(text, r'paid\s*/?\s*deposited to notified', 2)[-1]
+    chapter_via_total = _f16_amount_after(text, r'Aggregate of deductible amount under Chapter')
+
+    # Tax computation
+    taxable_income = _f16_amount_after(text, r'Total taxable income')
+    tax_on_total_income = _f16_amount_after(text, r'Tax on total income')
+    rebate = _f16_amount_after(text, r'Rebate under section 87A')
+    surcharge = _f16_amount_after(text, r'Surcharge, wherever applicable')
+    cess = _f16_amount_after(text, r'Health and education cess')
+    tax_payable = _f16_amount_after(text, r'Tax payable\s*\(13')
+    net_tax_payable = _f16_amount_after(text, r'Net tax payable')
+
+    # TDS — Part A summary "Total (Rs.) <paid> <deducted> <deposited>".
+    tds = _f16_amounts_after(text, r'Total \(Rs\.?\)', 3)
+    total_tax_deducted = tds[1] if tds[1] is not None else _f16_amount_after(text, r'sum of Rs\.')
+    total_tax_deposited = tds[2]
+
+    # ── Comprehensive, structured extraction (every line item on the form) ──
+    def amt(lbl):
+        return _f16_amount_after(text, lbl)
+
+    def amt_near(lbl, window=140):
+        # Amount that may sit a line or two below the label (OCR wraps some rows).
+        m = re.search(lbl + r'.{0,' + str(window) + r'}?' + _F16_AMT, text, re.IGNORECASE | re.DOTALL)
+        return _f16_to_amount(m.group(1)) if m else None
+
+    def ded(lbl):  # Chapter VI-A "deductible amount" = 2nd number on the line
+        return _f16_amounts_after(text, lbl, 2)[-1]
+
+    def ded3(lbl):  # rows with gross/qualifying/deductible = 3rd number
+        return _f16_amounts_after(text, lbl, 3)[-1]
+
+    period = re.search(r'(\d{2}-[A-Za-z]{3}-\d{4})\s+(\d{2}-[A-Za-z]{3}-\d{4})', text)
+    quarterly = []
+    for q in re.finditer(
+        r'\b(Q[1-4])\s+([A-Z]{5,})\s+' + _F16_AMT + r'\s+' + _F16_AMT + r'\s+' + _F16_AMT, text
+    ):
+        quarterly.append({
+            "quarter": q.group(1),
+            "receipt_number": q.group(2),
+            "amount_paid_credited": _f16_to_amount(q.group(3)),
+            "tax_deducted": _f16_to_amount(q.group(4)),
+            "tax_deposited": _f16_to_amount(q.group(5)),
+        })
+    verifier = re.search(
+        r'\bI,\s*([A-Z][A-Z .]+?)\s*,\s*son\s*/?\s*daughter of\s*([A-Z][A-Z .]+?)\s*[.,]?\s*[Ww]orking',
+        text,
+    )
+
+    # Employer email.
+    em = re.search(r'([A-Za-z0-9._%+-]+@\s*[A-Za-z0-9.-]+\.[A-Za-z]{2,})', text)
+    email = re.sub(r'\s+', '', em.group(1)) if em else None
+
+    # Part-A "Tax deducted and deposited through BOOK ADJUSTMENT" rows.
+    book_adjustment = []
+    for bm in re.finditer(
+        r'(?m)^\s*(\d{1,2})\s+' + _F16_AMT + r'\s+(\d+)\s+(\d+)\s+(\d{2}-\d{2}-\d{4})\s+([FUPO])\b',
+        text,
+    ):
+        book_adjustment.append({
+            "sl_no": int(bm.group(1)),
+            "tax_deposited": _f16_to_amount(bm.group(2)),
+            "receipt_number_form_24g": bm.group(3),
+            "ddo_serial_number_form_24g": bm.group(4),
+            "date": bm.group(5),
+            "status_of_matching": bm.group(6),
+        })
+
+    # Commissioner of Income Tax (TDS) office.
+    cit_m = re.search(
+        r'(The Commissioner of Income Tax[^\n]*(?:\n[^\n]*){0,2}?Delhi\s*-\s*\d{6})', text
+    )
+    cit_tds = re.sub(r'\s*\n\s*', ' ', cit_m.group(1)).strip() if cit_m else None
+
+    part_a = {
+        "certificate_number": find(r'Certificate N(?:o\.?|umber\s*:?)\s*([A-Z0-9]{5,})'),
+        "last_updated_on": find(r'Last updated on\s*([0-9]{1,2}-[A-Za-z]{3}-[0-9]{4})'),
+        "employer": {
+            "name": employer_name,
+            "address": employer_address,
+            "email": email,
+            "phone": phone,
+            "pan": employer_pan,
+            "tan": tan,
+        },
+        "employee": {"name": employee_name, "address": employee_address, "pan": employee_pan},
+        "commissioner_of_income_tax_tds": cit_tds,
+        "assessment_year": assessment_year,
+        "period_from": period.group(1) if period else None,
+        "period_to": period.group(2) if period else None,
+        "quarterly_tds": quarterly,
+        "tax_deposited_through_book_adjustment": book_adjustment,
+        "total_amount_paid_credited": tds[0],
+        "total_tax_deducted": total_tax_deducted,
+        "total_tax_deposited": total_tax_deposited,
+        "verification": {
+            "full_name": (verifier.group(1).strip() if verifier else find(r'Full Name:\s*([A-Z][A-Z .]+)')),
+            "father_name": verifier.group(2).strip() if verifier else None,
+            "designation": find(r'Designation:\s*([A-Za-z]+)', r'capacity of\s*([A-Za-z]+)'),
+            "place": find(r'Place\s+([A-Z][A-Za-z ]+?)(?:\s*\(|\s*Full|\s*Date|\n)'),
+            "date": find(r'Date\s+(\d{2}-[A-Za-z]{3}-\d{4})'),
+        },
+    }
+
+    part_b = {
+        "opting_out_of_115bac": find(r'opting out of taxation u/?s\s*11.?BAC[^\n]*?\b(Yes|No)\b'),
+        "gross_salary": {
+            "salary_u_s_17_1": amt(r'Salary as per provisions contained in section'),
+            "perquisites_u_s_17_2": amt_near(r'Value of perquisites under section 17'),
+            "profits_in_lieu_u_s_17_3": amt_near(r'Profits in lieu of salary under section 17'),
+            "salary_from_other_employers": salary_other,
+        },
+        "exemptions_u_s_10": {
+            "travel_concession_10_5": amt(r'Travel concession or assistance under section 10'),
+            "gratuity_10_10": amt(r'gratuity under section 10'),
+            "commuted_pension_10_10A": amt(r'Commuted value of pension under section 10'),
+            "leave_encashment_10_10AA": amt(r'leave salary encashment under section 10'),
+            "hra_10_13A": amt(r'House rent allowance under section 10'),
+            "other_allowances_10_14": amt(r'Other special allowances under section 10'),
+            "total_exemption_claimed_10": amt(r'Total amount of exemption claimed under section 10'),
+        },
+        "salary_from_current_employer": amt(r'Total amount of salary received from current employer'),
+        "deductions_u_s_16": {
+            "standard_deduction_16_ia": standard_deduction,
+            "entertainment_allowance_16_ii": amt(r'Entertainment allowance under section 16'),
+            "tax_on_employment_16_iii": amt(r'Tax on employment under section 16'),
+            "total_16": amt(r'Total amount of deductions under section 16'),
+        },
+        "income_chargeable_under_salaries": income_chargeable,
+        "other_income": {
+            "house_property": amt(r'from house property reported'),
+            "other_sources": amt(r'Income under the head Other Sources'),
+            "total": amt(r'Total amount of other income reported'),
+        },
+        "gross_total_income": gross_total_income,
+        "chapter_vi_a_deductions": {
+            "deduction_80C": ded(r'provident fund etc\.? under section 80C'),
+            "deduction_80CCC": ded(r'under section 80CCC'),
+            "deduction_80CCD_1": ded(r'section 80CCD\s*\(1\)'),
+            "total_80C_80CCC_80CCD1": ded(r'Total deduction under section 80C'),
+            "deduction_80CCD_1B": ded(r'paid\s*/?\s*deposited to notified'),
+            "deduction_80CCD_2_employer": ded(r'Employer to pension\s*scheme under section 80CCD'),
+            "deduction_80D": section_80d,
+            "deduction_80E": ded(r'interest on loan taken for higher'),
+            "deduction_80CCH_employee": ded(r'contribution by the employee to Agnipath'),
+            "deduction_80CCH_govt": ded(r'contribution by the Central Government'),
+            "deduction_80G": ded3(r'donations to certain funds'),
+            "deduction_80TTA": ded3(r'section 80TTA'),
+            "other_chapter_vi_a": ded3(r'\(n\)\s*Chapter VI-A'),
+            "aggregate_deductible_amount": chapter_via_total,
+        },
+        "total_taxable_income": taxable_income,
+        "tax_on_total_income": tax_on_total_income,
+        "rebate_u_s_87A": rebate,
+        "surcharge": surcharge,
+        "health_and_education_cess": cess,
+        "tax_payable": tax_payable,
+        "relief_u_s_89": amt(r'Relief under section 89'),
+        "tds_per_form_12BAA": amt_near(r'Tax deducted at source as per Form No\.?\s*12BAA'),
+        "net_tax_payable": net_tax_payable,
+    }
+    gs = part_b["gross_salary"]
+    gs["total"] = (gs["salary_u_s_17_1"] or 0) + (gs["perquisites_u_s_17_2"] or 0) + (gs["profits_in_lieu_u_s_17_3"] or 0)
+
+    data = {
+        "assessment_year": assessment_year,
+        "employee_pan": employee_pan,
+        "employer_pan": employer_pan,
+        "tan": tan,
+        "employer_name": employer_name,
+        "employer_address": employer_address,
+        "employee_name": employee_name,
+        "employee_address": employee_address,
+        "phone": phone,
+        "email": email,
+        "gross_salary": gross_salary,
+        "salary_chargeable": income_chargeable,
+        "gross_total_income": gross_total_income,
+        "standard_deduction": standard_deduction,
+        "section_80c": section_80c,
+        "section_80d": section_80d,
+        "section_80ccd1b": section_80ccd1b,
+        "chapter_vi_a_total": chapter_via_total,
+        "taxable_income": taxable_income,
+        "tax_on_total_income": tax_on_total_income,
+        "rebate_under_section_87a": rebate,
+        "surcharge": surcharge,
+        "health_and_education_cess": cess,
+        "tax_payable": tax_payable,
+        "net_tax_payable": net_tax_payable,
+        "total_tax_deducted": total_tax_deducted,
+        "total_tax_deposited": total_tax_deposited,
+        "part_a": part_a,
+        "part_b": part_b,
+        "raw_text": text,
+        "extraction_method": "ocr",
+    }
+    # Drop not-found top-level scalar keys so the normalizer's defaults apply
+    # cleanly. Keep the nested part_a / part_b blocks intact.
+    return {
+        k: v for k, v in data.items()
+        if v is not None or k in ("part_a", "part_b")
+    }
+
+
 def parse_form16(file_path: str) -> dict:
-    # Parse the Form 16 PDF and return the extracted data
-    parsed_data = parser.parse(file_path, return_output=True)
-    return parsed_data
+    """Parse a Form 16 PDF into structured data.
+
+    Strategy:
+      1. Try `form16-parser` (precise, structured) — best for clean single-TRACES PDFs.
+      2. On ANY failure, fall back to the OCR-text extractor, which renders the
+         page and reads it with Tesseract — robust to merged / re-saved / scanned
+         Form 16s that break the table parser.
+    Raise a clear error only if BOTH paths fail (or OCR finds nothing usable).
+    """
+    try:
+        return parser.parse(file_path, return_output=True)
+    except Exception:
+        tb = traceback.format_exc()
+        traceback.print_exc()
+        try:
+            log_path = os.path.join(os.path.dirname(__file__), "..", "..", "form16_errors.log")
+            with open(log_path, "a") as fh:
+                fh.write(f"\n===== form16_parser failed for {os.path.basename(file_path)}; trying OCR =====\n")
+                fh.write(tb)
+        except Exception:
+            pass
+
+        try:
+            result = parse_form16_ocr(file_path)
+        except Exception as ocr_exc:
+            traceback.print_exc()
+            raise ValueError(
+                "Could not read this Form 16 automatically. Please upload the "
+                "original Form 16 PDF, or enter the details manually."
+            ) from ocr_exc
+
+        # Reject an OCR pass that found no recognisable Form 16 fields.
+        detected = [
+            v for k, v in result.items()
+            if k not in ("raw_text", "extraction_method") and v
+        ]
+        if not detected:
+            raise ValueError(
+                "Could not read this Form 16 automatically. The document did not "
+                "contain recognisable Form 16 text. Please upload the original PDF "
+                "or enter the details manually."
+            )
+        return result
 
 def split_image_into_sections(image, rows=3, columns=1):
     width, height = image.size

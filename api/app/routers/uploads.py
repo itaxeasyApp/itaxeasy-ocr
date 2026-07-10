@@ -125,8 +125,12 @@ async def parse_form16_endpoint(file: UploadFile = File(...)) -> dict:
     # Parse the Form 16 PDF
     try:
         parsed_data = parse_form16(file_path)
+    except ValueError as e:
+        # Unparseable / unsupported PDF — a client problem, not a server crash.
+        # (helpers.parse_form16 has already logged the full traceback.)
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to parse Form 16 PDF: {e}")
+        raise HTTPException(status_code=422, detail=f"Could not parse Form 16 PDF: {e}")
     finally:
         # Clean up the uploaded file after processing
         await delete_file(file_path)
