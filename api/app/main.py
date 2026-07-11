@@ -26,3 +26,9 @@ app.add_middleware(
 # Include the uploads router
 app.include_router(uploads.router, prefix="/api", tags=["uploads"])
 
+
+# Root health endpoint (uptime checks + avoids a bare-domain 404).
+@app.get("/")
+def root():
+    return {"service": "ocr", "status": "ok"}
+
