@@ -1,8 +1,7 @@
-version: '3.8'
-
 services:
   ocr-api:
     build: .
+    container_name: ocr-ocr-api-1
     ports:
       - "9000:8000"
     volumes:
@@ -10,9 +9,11 @@ services:
     environment:
       - PYTHONPATH=/app
     restart: unless-stopped
+    # curl is not installed in the slim image, so the old curl-based healthcheck
+    # always failed. python + urllib are always present.
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/"]
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/', timeout=5).status < 500 else 1)"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 40s
+      start_period: 60s
