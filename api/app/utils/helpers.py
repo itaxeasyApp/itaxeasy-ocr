@@ -7,6 +7,7 @@ import cv2
 import pytesseract
 import numpy as np
 import re
+import uuid
 from ultralytics import YOLO
 from form16_parser import build_parser, Parser
 import traceback
@@ -81,10 +82,25 @@ except Exception as e:
     print("Error loading models:", e)
     raise
 
+def _safe_filename(raw: str) -> str:
+    """Build a filesystem-safe name from a client-supplied filename.
+
+    The uploaded name is attacker-controlled and `./uploads` is bind-mounted from
+    the host, so using it directly allows path traversal via "../". Keep only the
+    basename, strip anything unusual, and prefix a random token so concurrent
+    uploads of the same name cannot clobber each other.
+    """
+    base = os.path.basename(raw or "").strip() or "upload"
+    base = base.replace("\\", "/").split("/")[-1]
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    base = base.lstrip(".") or "upload"
+    return f"{uuid.uuid4().hex}_{base[:80]}"
+
+
 async def save_file(file, folder: str) -> str:
-    """Save uploaded file to the specified folder."""
+    """Save uploaded file to the specified folder under a sanitised name."""
     os.makedirs(folder, exist_ok=True)  # Ensure the folder exists
-    file_location = os.path.join(folder, file.filename)
+    file_location = os.path.join(folder, _safe_filename(file.filename))
     async with aiofiles.open(file_location, "wb") as out_file:
         content = await file.read()
         await out_file.write(content)

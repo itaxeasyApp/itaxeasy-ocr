@@ -1,5 +1,6 @@
 from fastapi import APIRouter, File, UploadFile, HTTPException
 from app.utils.helpers import save_file, convert_pdf_pages_to_images, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file,process_dl_image,process_bank_stat,pdf_gst_extraction
+from app.utils.purchase_invoice import parse_purchase_invoice
 from typing import Dict, List
 import shutil
 import os
@@ -137,6 +138,38 @@ async def parse_form16_endpoint(file: UploadFile = File(...)) -> dict:
 
     # Return the parsed data as JSON
     return parsed_data
+
+@router.post("/purchase-invoice")
+async def process_purchase_invoice(file: UploadFile = File(...)):
+    """Extract a supplier invoice into structured fields for the purchase-invoice form.
+
+    Purchase invoices only — the app never calls this for sales invoices.
+
+    Returns header fields, line items, totals and payment mode. Every field is
+    nullable: anything not found on the page comes back null rather than guessed,
+    because the user reviews and completes the form before saving. A missing
+    line-item table is reported via `meta.table_found`, not as an empty invoice.
+    """
+    if file.content_type not in ["application/pdf", "image/jpeg", "image/png"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid file type. Only PDF, JPEG or PNG files are accepted.",
+        )
+
+    file_path = None
+    try:
+        file_path = await save_file(file, "uploads/purchase-invoice")
+        result = parse_purchase_invoice(file_path, file.content_type)
+        return {"message": "Purchase invoice processed successfully", "data": result}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error processing the invoice: {e}")
+    finally:
+        # Never retain a customer's invoice on the server.
+        if file_path:
+            await delete_file(file_path)
+
 
 @router.get("/")
 async def home():
