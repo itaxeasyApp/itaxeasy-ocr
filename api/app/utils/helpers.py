@@ -9,6 +9,7 @@ import numpy as np
 import re
 import uuid
 from ultralytics import YOLO
+from app.utils.aadhaar_fields import extract_fields
 from form16_parser import build_parser, Parser
 import traceback
 import torch
@@ -55,18 +56,18 @@ except Exception as _e:
 # FastAPI app initialization
 app = FastAPI()
 print(YOLO)
-# Load the YOLO models
+# Load the YOLO models. Only PAN has a purpose-trained detector (best.pt).
+# Aadhaar has no trained model, so its fields are read from whole-image OCR text
+# by app.utils.aadhaar_fields.extract_fields (the old stock-COCO yolov8n step
+# localised nothing useful and only added noise).
 MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
 best_model_path = os.path.join(MODEL_DIR, 'best.pt')
-aadhar_model_path = os.path.join(MODEL_DIR, 'yolov8n.pt')
 print(best_model_path)
 # Verify paths
 if not os.path.exists(MODEL_DIR):
     raise FileNotFoundError(f"Model directory does not exist: {MODEL_DIR}")
 if not os.path.isfile(best_model_path):
     raise FileNotFoundError(f"PAN model not found: {best_model_path}")
-if not os.path.isfile(aadhar_model_path):
-    raise FileNotFoundError(f"Aadhar model not found: {aadhar_model_path}")
 
 # Configure device
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -76,8 +77,6 @@ print("Using device:", device)
 try:
     model_pan = YOLO(best_model_path).to(device)
     print("PAN model loaded successfully.",model_pan)
-    model_aadhar = YOLO(aadhar_model_path).to(device)
-    print("Aadhar model loaded successfully.",model_aadhar)
 except Exception as e:
     print("Error loading models:", e)
     raise
@@ -216,79 +215,22 @@ def deskew_by_readability(image, max_angle: int = 10, step: int = 1) -> np.ndarr
 
     return rotate_image(image, best_angle)
 
-# Regex patterns for extracting specific fields
-def extract_fields(ocr_text: str) -> Dict[str, List[str]]:
-    # Regex for Aadhar Number (12 digits)
-    aadhar_regex = r'\b\d{4}\s\d{4}\s\d{4}\b'
-    aadhar_numbers = re.findall(aadhar_regex, ocr_text)
-
-    # Keep only the first Aadhar number if multiple are found
-    if len(aadhar_numbers) > 1:
-        aadhar_numbers = [aadhar_numbers[0]]
-
-    # Regex for Date of Birth (DD/MM/YYYY)
-    dob_regex = r'\b\d{2}/\d{2}/\d{4}\b'
-    dob = re.findall(dob_regex, ocr_text)
-
-    # Regex for Gender (Male/Female)
-    gender_regex = r'\b(MALE|FEMALE)\b'
-    gender = re.findall(gender_regex, ocr_text)
-
-    # Regex for Mobile Number (10 digits)
-    mobile_regex = r'\b\d{10}\b'
-    mobile_numbers = re.findall(mobile_regex, ocr_text)
-
-    address_pattern = r'(?:Address\s*:\s*)?([\w\s,/-]+)\n([\w\s,/-]+)\n([\w\s,/-]+)\n?PIN\s*[:.-]?\s*(\d{6})'
-    address = re.findall(address_pattern, ocr_text)
-    # Regex for Name (Assuming name is in "First Last" format)
-    name_regex = r'\b([A-Z][a-z]+(?: [A-Z][a-z]+)?)\b'
-    names = re.findall(name_regex, ocr_text)
-    print(address)
-    return {
-        "Aadhar Numbers": aadhar_numbers,
-        "Date of Birth": dob,
-        "Gender": gender,
-        "Mobile Numbers": mobile_numbers,
-        "Names": names,
-        "address":address
-    }
-
 # Function to process uploaded image and extract Aadhar fields
 def process_image(image_path: str) -> Dict[str, List[str]]:
-    # Load the image
+    """Deskew, OCR the whole Aadhaar image, and extract the fields.
+
+    Field parsing lives in app.utils.aadhaar_fields.extract_fields (pure +
+    unit-tested). Returns the ``extracted_fields`` dict the mobile app consumes.
+    """
     image = cv2.imread(image_path)
+    if image is None:
+        raise HTTPException(status_code=400, detail="Unable to read the image from the provided path.")
 
-    # Deskew the image for better OCR accuracy
+    # Deskew for better OCR accuracy, then read the whole card.
     image = deskew_by_readability(image)
-
-    # Perform OCR on the entire image
     ocr_text = pytesseract.image_to_string(image)
 
-    # Apply regex to extract specific information
-    extracted_fields = extract_fields(ocr_text)
-
-    # Use YOLO to detect areas of interest (optional)
-    results = model_aadhar.predict(image, conf=0.25)  # Set the confidence threshold as needed
-    print(results)
-    # Process the bounding boxes detected by YOLO and perform OCR on them
-    for result in results:
-        for box in result.boxes:
-            x1, y1, x2, y2 = map(int, box.xyxy[0][:4])  # Extract coordinates of the bounding box
-
-            # Crop the detected region
-            roi = image[y1:y2, x1:x2]
-
-            # Perform OCR on the cropped image
-            ocr_text_box = pytesseract.image_to_string(roi)
-
-            # Apply regex to extract specific fields from the cropped image
-            extracted_fields_box = extract_fields(ocr_text_box)
-
-            # Merge the fields extracted from the box with the full image fields
-            for key in extracted_fields_box:
-                extracted_fields[key].extend(extracted_fields_box[key])
-            print(extract_fields)
-    return extracted_fields
+    return extract_fields(ocr_text)
 
 # Form 16 parsing function (already defined)
 parser = build_parser()

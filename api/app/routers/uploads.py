@@ -47,14 +47,18 @@ async def process_aadhar(file: UploadFile = File(...)):
     
     try:
         print(file.content_type)
-        # If PDF, convert to image for further processing
+        # If PDF, convert each page to an image and merge the fields found on any
+        # page (the previous code referenced `extracted_fields` before it was
+        # assigned, so a PDF upload always crashed with a NameError).
         if file.content_type == "application/pdf":
-            image_paths = convert_pdf_pages_to_images(file_path, "uploads/aadhar")
-            for image_path in image_paths:
-                fields = process_image(image_path)  # Process each image page
-                extracted_fields.append(fields)
-
-            extracted_fields = process_image(image_path)
+            extracted_fields = {}
+            for image_path in convert_pdf_pages_to_images(file_path, "uploads/aadhar"):
+                page_fields = process_image(image_path)
+                for key, values in page_fields.items():
+                    bucket = extracted_fields.setdefault(key, [])
+                    for value in values:
+                        if value not in bucket:
+                            bucket.append(value)
         else:
             # If image, process directly
             extracted_fields = process_image(file_path)
