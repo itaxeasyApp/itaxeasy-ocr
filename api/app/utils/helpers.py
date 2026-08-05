@@ -288,7 +288,11 @@ _Table.dataframe = property(_dataframe_prop.fget, _safe_dataframe_setter)
 # that the API normalizer already understands.
 
 # Matches a rupee amount incl. common OCR quirks: "836797 .00", "1,195,534.00".
-_F16_AMT = r'([0-9][0-9,]*\s*\.\s*[0-9]{2})'
+# The trailing (?!\d) stops a row number running into its own amount: in a text
+# layer "3. 836797.00" would otherwise match as "3. 83" (→ 3.83) and swallow the
+# real figure. Requiring the paise to end the number forces the match onto
+# "836797.00" instead.
+_F16_AMT = r'([0-9][0-9,]*\s*\.\s*[0-9]{2})(?!\d)'
 
 
 def _f16_to_amount(raw):
@@ -555,6 +559,8 @@ def parse_form16_ocr(file_path: str) -> dict:
     # Chapter VI-A deductions — the "deductible amount" is the last number on the line.
     section_80c = _f16_amounts_after(text, r'Total deduction under section 80C', 2)[-1]
     section_80d = _f16_amounts_after(text, r'health insurance premia under section', 2)[-1]
+    if section_80d is None:  # label and figures on separate lines in a text layer
+        section_80d = _f16_amounts_near(text, r'health insurance premia under section', 2)[-1]
     section_80ccd1b = _f16_amounts_after(text, r'paid\s*/?\s*deposited to notified', 2)[-1]
     chapter_via_total = _f16_amount_after(text, r'Aggregate of deductible amount under Chapter')
 
@@ -665,7 +671,15 @@ def parse_form16_ocr(file_path: str) -> dict:
     }
 
     part_b = {
-        "opting_out_of_115bac": find(r'opting out of taxation u/?s\s*11.?BAC[^\n]*?\b(Yes|No)\b'),
+        # The regime answer sits to the RIGHT of its question in the form, which
+        # OCR flattens onto one line but a text layer can place on the line
+        # *before* the label ("A No" / "Whether opting out of taxation ..."), so
+        # look both ways. This flag decides the whole return: it selects the tax
+        # regime, and under 115BAC most of Chapter VI-A must be nil.
+        "opting_out_of_115bac": find(
+            r'opting out of taxation u/?s\s*11.?BAC[^\n]*?\b(Yes|No)\b',
+            r'\b(Yes|No)\b[^\n]{0,10}\n[^\n]{0,20}Whether opting out of taxation',
+        ),
         "gross_salary": {
             "salary_u_s_17_1": amt(r'Salary as per provisions contained in section'),
             "perquisites_u_s_17_2": amt_near(r'Value of perquisites under section 17'),
@@ -712,8 +726,11 @@ def parse_form16_ocr(file_path: str) -> dict:
             "deduction_80CCH_employee": ded(r'contribution by the employee to Agnipath'),
             "deduction_80CCH_govt": ded(r'contribution by the Central Government'),
             "deduction_80G": ded3(r'donations to certain funds'),
-            "deduction_80TTA": ded3(r'section 80TTA'),
-            "other_chapter_vi_a": ded3(r'\(n\)\s*Chapter VI-A'),
+            # Anchor on the opening words of each row: the section number is the
+            # tail of a wrapped label, so it can sit *after* the row's own
+            # figures and a forward search from it then finds the wrong row.
+            "deduction_80TTA": ded3(r'interest on deposits in savings account'),
+            "other_chapter_vi_a": ded3(r'amount deductible under any other provision'),
             "aggregate_deductible_amount": chapter_via_total,
         },
         "total_taxable_income": taxable_income,
