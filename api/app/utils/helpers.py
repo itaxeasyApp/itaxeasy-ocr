@@ -317,6 +317,22 @@ def _f16_amount_after(text, label):
     return _f16_amounts_after(text, label, 1)[0]
 
 
+def _f16_amounts_near(text, label, count=1, window=120):
+    """Up to `count` amounts shortly after `label`, allowing line breaks between.
+
+    OCR flattens a table row onto one line, so the same-line search above finds
+    its figures. A PDF text layer keeps each cell separate, so a wrapped label
+    and its amounts land on different reconstructed lines — e.g. the 80CCD(2)
+    figures sit on the "(f)" row between the two halves of its label. The window
+    is deliberately tight so a miss cannot silently borrow the next row's number.
+    """
+    pattern = label + r'.{0,' + str(window) + r'}?' + (r'.{0,30}?'.join([_F16_AMT] * count))
+    m = re.search(pattern, text, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return [None] * count
+    return [_f16_to_amount(g) for g in m.groups()]
+
+
 def _f16_line_text(words):
     # words are (text, left, top, right) tuples; join the TEXT, ordered left→right.
     return " ".join(w[0] for w in sorted(words, key=lambda w: w[1])).strip()
@@ -423,10 +439,62 @@ def _f16_extract_parties_impl(img):
     return emp_name, emp_addr, eme_name, eme_addr
 
 
+def _f16_pdf_text_layer(file_path: str):
+    """The PDF's embedded text, when it has any.
+
+    A TRACES Form 16 is a text PDF — the exact characters are already in the
+    file. Rendering it to an image and running Tesseract re-derives those
+    characters from pixels, which can silently misread one: in production a "2"
+    came back as a "9" and inflated a Chapter VI-A total from ₹2,05,754 to
+    ₹9,05,754, because the Tesseract build in the container differs from the one
+    used in development. Reading the text layer removes that entire class of
+    error and makes the result independent of the OCR engine's version.
+
+    Genuinely scanned Form 16s carry no text layer and still fall through to OCR.
+    """
+    try:
+        import pymupdf  # ships with form16_parser
+    except ImportError:
+        return None
+
+    # Rebuild visual lines from word coordinates rather than using the default
+    # reading-order text. Every amount regex here expects "<label> … <amount>"
+    # on ONE line, which is how the OCR output reads; plain get_text() breaks a
+    # table row across several lines and every lookup then misses.
+    try:
+        with pymupdf.open(file_path) as doc:
+            lines = []
+            for page in doc:
+                rows = {}
+                for x0, y0, _x1, _y1, word, *_rest in page.get_text("words"):
+                    # Group by baseline, tolerating sub-pixel drift within a row.
+                    rows.setdefault(round(y0 / 3), []).append((x0, word))
+                for key in sorted(rows):
+                    lines.append(" ".join(w for _x, w in sorted(rows[key])))
+            text = "\n".join(lines)
+    except Exception:
+        return None
+
+    # A scanned page yields a few stray characters at most; a real Form 16 body
+    # carries hundreds of digits. Require enough signal before trusting it.
+    if len(re.findall(r"\d", text)) < 100:
+        return None
+    return text
+
+
 def parse_form16_ocr(file_path: str) -> dict:
-    """OCR + regex extraction of a Form 16 (robust to merged/re-saved/scanned PDFs)."""
-    pages = convert_from_path(file_path, 300)  # 300 DPI for reliable OCR
-    text = "\n".join(pytesseract.image_to_string(pg) for pg in pages)
+    """Text-layer (preferred) or OCR + regex extraction of a Form 16.
+
+    Robust to merged / re-saved / scanned PDFs, which is where the structured
+    `form16_parser` gives up.
+    """
+    text = _f16_pdf_text_layer(file_path)
+    extraction_method = "text"
+    pages = None
+    if text is None:
+        pages = convert_from_path(file_path, 300)  # 300 DPI for reliable OCR
+        text = "\n".join(pytesseract.image_to_string(pg) for pg in pages)
+        extraction_method = "ocr"
 
     def find(*patterns):
         for p in patterns:
@@ -436,7 +504,9 @@ def parse_form16_ocr(file_path: str) -> dict:
         return None
 
     # Identity
-    assessment_year = find(r'Assessment Year\s*:?\s*(\d{4}\s*-\s*\d{2,4})')
+    # The label and the year can be separated by a row marker or a wrapped cell,
+    # so tolerate a little text between them instead of returning nothing.
+    assessment_year = find(r'Assessment\s+Year[^0-9]{0,25}(\d{4}\s*[-–—]\s*\d{2,4})')
     if assessment_year:
         assessment_year = re.sub(r'\s+', '', assessment_year)
     employee_pan = find(
@@ -465,6 +535,11 @@ def parse_form16_ocr(file_path: str) -> dict:
 
     # Employer / employee name + address (two-column block on page 1, split by word
     # position), and a contact number.
+    if pages is None:
+        # The identity block is read positionally off the rendered page, so
+        # page 1 is still needed even when the body text came from the text
+        # layer. Only the first page is rendered — the rest are not used here.
+        pages = convert_from_path(file_path, 300, first_page=1, last_page=1)
     employer_name, employer_address, employee_name, employee_address = _f16_extract_parties(pages[0])
     phone = _f16_phone(text)
 
@@ -499,7 +574,10 @@ def parse_form16_ocr(file_path: str) -> dict:
 
     # ── Comprehensive, structured extraction (every line item on the form) ──
     def amt(lbl):
-        return _f16_amount_after(text, lbl)
+        # Same line first (how OCR renders a row), then the same row spread over
+        # several lines (how a PDF text layer renders it).
+        v = _f16_amount_after(text, lbl)
+        return v if v is not None else _f16_amounts_near(text, lbl, 1)[0]
 
     def amt_near(lbl, window=140):
         # Amount that may sit a line or two below the label (OCR wraps some rows).
@@ -507,10 +585,12 @@ def parse_form16_ocr(file_path: str) -> dict:
         return _f16_to_amount(m.group(1)) if m else None
 
     def ded(lbl):  # Chapter VI-A "deductible amount" = 2nd number on the line
-        return _f16_amounts_after(text, lbl, 2)[-1]
+        v = _f16_amounts_after(text, lbl, 2)[-1]
+        return v if v is not None else _f16_amounts_near(text, lbl, 2)[-1]
 
     def ded3(lbl):  # rows with gross/qualifying/deductible = 3rd number
-        return _f16_amounts_after(text, lbl, 3)[-1]
+        v = _f16_amounts_after(text, lbl, 3)[-1]
+        return v if v is not None else _f16_amounts_near(text, lbl, 3)[-1]
 
     period = re.search(r'(\d{2}-[A-Za-z]{3}-\d{4})\s+(\d{2}-[A-Za-z]{3}-\d{4})', text)
     quarterly = []
@@ -621,7 +701,12 @@ def parse_form16_ocr(file_path: str) -> dict:
             "deduction_80CCD_1": ded(r'section 80CCD\s*\(1\)'),
             "total_80C_80CCC_80CCD1": ded(r'Total deduction under section 80C'),
             "deduction_80CCD_1B": ded(r'paid\s*/?\s*deposited to notified'),
-            "deduction_80CCD_2_employer": ded(r'Employer to pension\s*scheme under section 80CCD'),
+            # Anchored on the first half of the label only: "by Employer to
+            # pension" is unique to row (f) — 80CCD(1) and (1B) word it
+            # differently — and the row's own figures can sit between the two
+            # halves of the wrapped label, so requiring both halves adjacent
+            # misses the row entirely.
+            "deduction_80CCD_2_employer": ded(r'by Employer to pension'),
             "deduction_80D": section_80d,
             "deduction_80E": ded(r'interest on loan taken for higher'),
             "deduction_80CCH_employee": ded(r'contribution by the employee to Agnipath'),
@@ -643,6 +728,35 @@ def parse_form16_ocr(file_path: str) -> dict:
     }
     gs = part_b["gross_salary"]
     gs["total"] = (gs["salary_u_s_17_1"] or 0) + (gs["perquisites_u_s_17_2"] or 0) + (gs["profits_in_lieu_u_s_17_3"] or 0)
+
+    # ── Reconcile the Chapter VI-A aggregate ──────────────────────────────────
+    # The form states this total three independent ways: the printed "Aggregate
+    # of deductible amount" line, the sum of the individual rows, and
+    # (gross total income − total taxable income). All three must agree, so a
+    # single misread character in the printed line is provable rather than
+    # invisible — and it is the one number a taxpayer notices, because it drives
+    # the deduction shown in the app. Prefer the arithmetic when they disagree.
+    via = part_b["chapter_vi_a_deductions"]
+    # (d) is the 80C+80CCC+80CCD(1) subtotal, so its three components are
+    # deliberately excluded here — counting both would double up.
+    row_keys = (
+        "total_80C_80CCC_80CCD1", "deduction_80CCD_1B", "deduction_80CCD_2_employer",
+        "deduction_80D", "deduction_80E", "deduction_80CCH_employee",
+        "deduction_80CCH_govt", "deduction_80G", "deduction_80TTA", "other_chapter_vi_a",
+    )
+    rows_sum = sum(via.get(k) or 0 for k in row_keys)
+    derived = None
+    if gross_total_income is not None and taxable_income is not None:
+        derived = round(gross_total_income - taxable_income)
+
+    # Trust the income arithmetic first — both of its inputs are printed totals
+    # in their own right — then the row sum, and the scanned line only if
+    # neither is available.
+    trusted = derived if derived is not None else (rows_sum or None)
+    if trusted is not None and (chapter_via_total is None or abs(chapter_via_total - trusted) > 1):
+        via["aggregate_deductible_amount_reported"] = chapter_via_total
+        via["aggregate_deductible_amount"] = trusted
+        chapter_via_total = trusted
 
     data = {
         "assessment_year": assessment_year,
@@ -675,7 +789,7 @@ def parse_form16_ocr(file_path: str) -> dict:
         "part_a": part_a,
         "part_b": part_b,
         "raw_text": text,
-        "extraction_method": "ocr",
+        "extraction_method": extraction_method,
     }
     # Drop not-found top-level scalar keys so the normalizer's defaults apply
     # cleanly. Keep the nested part_a / part_b blocks intact.
