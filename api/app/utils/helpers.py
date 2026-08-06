@@ -965,6 +965,27 @@ def _comp_wrapped_field(text, label, stop=None):
     return None
 
 
+def _comp_tax_regime(text):
+    """Which regime the sheet was computed under, taken from its own heading.
+
+    Every figure below the heading depends on this: the slabs, the ₹75,000
+    standard deduction, and a Chapter VI-A total of nil that is a *consequence*
+    of the new regime rather than an absence of investments. A consumer that
+    assumed the wrong regime would recompute a materially different liability
+    from the very same numbers, so leave it null rather than guess when the
+    sheet does not say.
+    """
+    heading = re.search(
+        r"Computation of Total Income\s*\[([^\]]*)\]", text, re.IGNORECASE
+    )
+    scope = heading.group(1) if heading else text
+    if re.search(r"New\s*Tax\s*Regime|115BAC", scope, re.IGNORECASE):
+        return "new"
+    if re.search(r"Old\s*Tax\s*Regime|Normal\s*Provision", scope, re.IGNORECASE):
+        return "old"
+    return None
+
+
 def _comp_loss_head(heading):
     h = heading.lower()
     if "house" in h:
@@ -1204,14 +1225,16 @@ def parse_computation_sheet(file_path: str) -> dict:
     carried_forward_loss = (
         sum(s["carried_forward"] for s in loss_statements) if loss_statements else None
     )
-    # ITR-1 is barred by a loss brought forward as much as by one carried
-    # forward, so the carried-forward total alone is the wrong test. One sample
-    # sheet proves it: its house-property loss dates from AY 2018-19, so the
-    # eight-year limit expires it this year and it carries forward NIL — yet the
-    # return is still ITR-2, because the loss was brought into the year.
-    has_loss_carry_forward = any(
-        s["brought_forward"] or s["carried_forward"] for s in loss_statements
-    )
+    # Two different questions, deliberately kept apart. "Is ITR-1 barred?" is
+    # answered by a loss brought forward just as much as by one carried forward.
+    # "Should Schedule CFL carry anything into next year?" is answered only by
+    # the carried-forward column. One sample sheet separates them: its
+    # house-property loss dates from AY 2018-19, so the eight-year limit expires
+    # it this year — it is brought forward but carries NIL onward. A single flag
+    # spanning both would either bar the wrong return or assert a carry-forward
+    # the sheet explicitly denies.
+    has_brought_forward_loss = any(s["brought_forward"] for s in loss_statements)
+    has_loss_to_carry_forward = any(s["carried_forward"] for s in loss_statements)
 
     income = {
         "salary": salary_income,
@@ -1232,6 +1255,10 @@ def parse_computation_sheet(file_path: str) -> dict:
         "extraction_method": extraction_method,
         "vendor": vendor,
         "vendor_verified": vendor in _COMP_VENDORS_VERIFIED,
+        # Every figure below the heading is regime-dependent — the slabs, the
+        # ₹75,000 standard deduction, and a nil Chapter VI-A that is a
+        # consequence of the new regime rather than an absence of investments.
+        "tax_regime": _comp_tax_regime(text),
         "warnings": _comp_warnings(vendor, income, other_sources_breakup),
         "assessment_year": assessment_year,
         "assessee_name": assessee_name,
@@ -1260,9 +1287,36 @@ def parse_computation_sheet(file_path: str) -> dict:
         },
         "loss_statements": loss_statements,
         "carried_forward_loss": carried_forward_loss,
-        "has_loss_carry_forward": has_loss_carry_forward,
+        "has_brought_forward_loss": has_brought_forward_loss,
+        "has_loss_to_carry_forward": has_loss_to_carry_forward,
+        # Either one bars ITR-1, which is the question the filing flow asks.
+        "bars_itr1": has_brought_forward_loss or has_loss_to_carry_forward,
         "raw_text": text,
     }
+
+
+def _has_any_value(obj, skip=("raw_text", "extraction_method", "document_type")):
+    """True when a parse result carries at least one real value.
+
+    Checking the top-level keys is not enough. A parser that recognises the
+    *shape* of a Form 16 but reads nothing out of it still returns
+    {"part_a": {...}, "part_b": {...}} — containers that are truthy while every
+    leaf inside them is None. That skeleton used to leave here as HTTP 200,
+    telling the app a document it could not read had been read perfectly, which
+    is worse than an error: an error sends someone to re-upload, a silent empty
+    success sends them to file. So look at the leaves, not the containers.
+    """
+    if isinstance(obj, dict):
+        return any(_has_any_value(v, skip) for k, v in obj.items() if k not in skip)
+    if isinstance(obj, (list, tuple)):
+        return any(_has_any_value(v, skip) for v in obj)
+    if isinstance(obj, str):
+        return bool(obj.strip())
+    if isinstance(obj, bool):
+        return False  # a default flag is not evidence the document was read
+    if isinstance(obj, (int, float)):
+        return obj != 0
+    return obj is not None
 
 
 def parse_form16(file_path: str) -> dict:
@@ -1288,7 +1342,11 @@ def parse_form16(file_path: str) -> dict:
         )
 
     try:
-        return parser.parse(file_path, return_output=True)
+        structured = parser.parse(file_path, return_output=True)
+        if _has_any_value(structured):
+            return structured
+        # An empty skeleton is not a parse. Fall through to the OCR path.
+        raise ValueError("form16_parser returned no values")
     except Exception:
         tb = traceback.format_exc()
         traceback.print_exc()
@@ -1310,11 +1368,7 @@ def parse_form16(file_path: str) -> dict:
             ) from ocr_exc
 
         # Reject an OCR pass that found no recognisable Form 16 fields.
-        detected = [
-            v for k, v in result.items()
-            if k not in ("raw_text", "extraction_method") and v
-        ]
-        if not detected:
+        if not _has_any_value(result):
             raise ValueError(
                 "Could not read this Form 16 automatically. The document did not "
                 "contain recognisable Form 16 text. Please upload the original PDF "
@@ -1640,3 +1694,87 @@ def process_bank_stat(pdf_path, num_rows=3):
         return {"message": "Failed to process bank statement", "error": str(e)}
 
 
+
+def parse_tax_document(file_path: str) -> dict:
+    """Parse whichever tax document this is — a Form 16 or a computation sheet.
+
+    A client hands over "my tax papers", not a document class. Requiring the
+    caller to say which of the two it is pushes the identification onto the
+    person least equipped to make it, and getting it wrong used to mean a
+    computation sheet parsed as a Form 16: HTTP 200, the taxpayer's address in
+    the name field, every money field zero.
+
+    The two are already told apart reliably from their text — a Form 16 carries
+    TRACES markings, a computation sheet its own headings — so route on that and
+    label what came back, rather than making it the uploader's problem.
+    """
+    text = _f16_pdf_text_layer(file_path)
+    slug, label = identify_document(text or "")
+
+    if slug == "computation_of_income":
+        return parse_computation_sheet(file_path)
+
+    # No text layer means a scan, which carries no wording to classify — hand it
+    # to the Form 16 path so its OCR fallback still gets a chance.
+    if slug in (None, "form16"):
+        result = parse_form16(file_path)
+        if isinstance(result, dict):
+            result.setdefault("document_type", "form16")
+        return result
+
+    raise ValueError(
+        f"This looks like {label}, not a Form 16 or a computation of income. "
+        "Those are the two this step can read — upload one of them, or enter "
+        "these figures manually."
+    )
+
+# What an ITR-2 filer actually hands over. Each entry is matched on wording the
+# document itself carries, most specific first: "FORM NO. 16A" must be tested
+# before "FORM NO. 16", and both before the bare TRACES fallback, or a TDS
+# certificate for interest income gets parsed as a salary certificate.
+_DOC_SIGNATURES = (
+    ("form16a", "a Form 16A (TDS certificate for non-salary income)",
+     (r"FORM\s*NO\.?\s*16A\b",)),
+    ("form26as", "a Form 26AS (annual tax statement)",
+     (r"Form\s*26AS", r"Annual Tax Statement")),
+    ("tis", "a Taxpayer Information Summary (TIS)",
+     (r"Taxpayer Information Summary",)),
+    ("ais", "an Annual Information Statement (AIS)",
+     (r"Annual Information Statement",)),
+    ("capital_gains_statement", "a capital-gains / broker profit-and-loss statement",
+     (r"Capital Gains? Statement", r"Realis[ez]d\s*(?:Profit|P\s*&\s*L|Gain)",
+      r"Trade\s*wise\s*(?:Exit|Profit)", r"Zerodha|Groww|Upstox|Angel\s*One|"
+      r"ICICI\s*Direct|HDFC\s*Securities|Kotak\s*Securities|Sharekhan")),
+    ("bank_interest_certificate", "a bank interest certificate",
+     (r"Interest\s*Certificate", r"Certificate\s*of\s*Interest")),
+    ("form10e", "a Form 10E (relief under section 89)",
+     (r"FORM\s*NO\.?\s*10E\b",)),
+    ("form12bb", "a Form 12BB (investment declaration)",
+     (r"FORM\s*NO\.?\s*12BB\b",)),
+)
+
+
+def identify_document(text: str):
+    """What kind of tax document this is, read from its own wording.
+
+    Returns (slug, human_label). Both are None when nothing matches.
+
+    Naming the document matters even when we cannot parse it. Everything that
+    was not a Form 16 used to reach the Form 16 parser and fail as "Could not
+    read this Form 16" — which tells someone who uploaded a broker statement
+    that their Form 16 is broken, and sends them looking for a problem that does
+    not exist. Saying "this is a capital-gains statement, which is not what this
+    step wants" is the difference between a dead end and an instruction.
+    """
+    if not text:
+        return None, None
+    if is_computation_sheet(text):
+        return "computation_of_income", "a computation of income"
+    for slug, label, patterns in _DOC_SIGNATURES:
+        if any(re.search(p, text, re.IGNORECASE) for p in patterns):
+            return slug, label
+    if re.search(r"FORM\s*NO\.?\s*16\b", text, re.IGNORECASE) or re.search(
+        r"TRACES", text, re.IGNORECASE
+    ):
+        return "form16", "a Form 16"
+    return None, None

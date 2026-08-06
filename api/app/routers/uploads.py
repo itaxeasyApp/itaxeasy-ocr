@@ -1,5 +1,5 @@
 from fastapi import APIRouter, File, UploadFile, HTTPException
-from app.utils.helpers import save_file, convert_pdf_pages_to_images, process_image, process_pan_image, parse_form16, process_invoice_file,delete_file,process_dl_image,process_bank_stat,pdf_gst_extraction
+from app.utils.helpers import save_file, convert_pdf_pages_to_images, process_image, process_pan_image, parse_form16, parse_tax_document, process_invoice_file,delete_file,process_dl_image,process_bank_stat,pdf_gst_extraction
 from app.utils.purchase_invoice import parse_purchase_invoice
 from typing import Dict, List
 import shutil
@@ -142,6 +142,31 @@ async def parse_form16_endpoint(file: UploadFile = File(...)) -> dict:
 
     # Return the parsed data as JSON
     return parsed_data
+
+@router.post("/parse_tax_document")
+async def parse_tax_document_endpoint(file: UploadFile = File(...)) -> dict:
+    """Accept a Form 16 or a computation sheet and work out which it is.
+
+    /parse_form16 deliberately refuses anything that is not a Form 16, so it
+    stays the strict endpoint. This one takes either and says in the response
+    which it read, so the app can offer a single "upload your document" step.
+    """
+    upload_dir = './uploads/'
+    os.makedirs(upload_dir, exist_ok=True)
+    file_path = os.path.join(upload_dir, file.filename)
+
+    with open(file_path, "wb") as buffer:
+        shutil.copyfileobj(file.file, buffer)
+
+    try:
+        return parse_tax_document(file_path)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Could not parse this document: {e}")
+    finally:
+        await delete_file(file_path)
+
 
 @router.post("/purchase-invoice")
 async def process_purchase_invoice(file: UploadFile = File(...)):
