@@ -469,12 +469,23 @@ def _f16_pdf_text_layer(file_path: str):
         with pymupdf.open(file_path) as doc:
             lines = []
             for page in doc:
-                rows = {}
-                for x0, y0, _x1, _y1, word, *_rest in page.get_text("words"):
-                    # Group by baseline, tolerating sub-pixel drift within a row.
-                    rows.setdefault(round(y0 / 3), []).append((x0, word))
-                for key in sorted(rows):
-                    lines.append(" ".join(w for _x, w in sorted(rows[key])))
+                # Cluster words into visual rows by baseline proximity. Fixed
+                # buckets (round(y0 / 3)) split a row whenever its words happen
+                # to straddle a bucket edge, and the two halves then land on
+                # separate lines — that is what stranded the "0" underneath a
+                # bare "Tax Payable" on a computation sheet, so the amount
+                # lookup found a label with no figure on it. Growing each row
+                # from its first word's baseline has no edges to straddle.
+                rows = []
+                for x0, y0, _x1, _y1, word, *_rest in sorted(
+                    page.get_text("words"), key=lambda w: (w[1], w[0])
+                ):
+                    if rows and y0 - rows[-1][0] <= 3:
+                        rows[-1][1].append((x0, word))
+                    else:
+                        rows.append((y0, [(x0, word)]))
+                for _y, row in rows:
+                    lines.append(" ".join(w for _x, w in sorted(row)))
             text = "\n".join(lines)
     except Exception:
         return None
@@ -551,7 +562,15 @@ def parse_form16_ocr(file_path: str) -> dict:
     # gross stays consistent with "income chargeable" (gross − standard ded.).
     gross_17_1 = _f16_amount_after(text, r'Salary as per provisions contained in section')
     salary_other = _f16_amount_after(text, r'salary received from other employer')
-    gross_salary = (gross_17_1 + (salary_other or 0)) if gross_17_1 is not None else None
+    # Row 1(d) Total = 1(a) + 1(b) + 1(c). Reporting only 1(a) understates gross
+    # salary for anyone with a company car, rent-free accommodation or ESOPs —
+    # and this figure feeds the Rs 50 lakh ITR-1 eligibility test, so an
+    # understatement can route a taxpayer into the wrong return.
+    perquisites_17_2 = _f16_amount_after(text, r'Value of perquisites under section 17')
+    profits_17_3 = _f16_amount_after(text, r'Profits in lieu of salary under section 17')
+    gross_salary = (
+        gross_17_1 + (perquisites_17_2 or 0) + (profits_17_3 or 0) + (salary_other or 0)
+    ) if gross_17_1 is not None else None
     standard_deduction = _f16_amount_after(text, r'Standard deduction under section')
     income_chargeable = _f16_amount_after(text, r'Income chargeable under the head')
     gross_total_income = _f16_amount_after(text, r'Gross total income')
@@ -816,6 +835,436 @@ def parse_form16_ocr(file_path: str) -> dict:
     }
 
 
+"""
+Computation-of-income sheets
+============================
+
+A "computation of total income" is what a practitioner's software (CompuTax,
+Genius, Winman) prints for a client before filing. It is NOT an issued document
+— unlike a Form 16 there is no certificate number and no TRACES signature — so
+it must never be the sole source for a filed return. What it is good for is
+prefill and cross-checking, because it carries several things a Form 16 cannot:
+date of birth, father's name, bank account with IFSC, AO code, the per-employer
+salary split, and an itemised interest/dividend breakdown.
+
+These are text PDFs, so the text layer is read directly and the label set is
+completely different from a Form 16 — hence a separate parser rather than more
+fallbacks bolted onto the Form 16 one.
+"""
+
+# Distinctive of a computation sheet and absent from a Form 16.
+_COMP_MARKERS = (
+    r"Computation of Total Income",
+    r"Income from Salary \(Chapter IV ?A\)",
+    r"Gross Total Income",
+)
+
+
+def is_computation_sheet(text: str) -> bool:
+    """True when the text reads like a computation sheet rather than a Form 16."""
+    hits = sum(1 for m in _COMP_MARKERS if re.search(m, text, re.IGNORECASE))
+    return hits >= 2 and not re.search(r"FORM NO\.?\s*16|TRACES", text, re.IGNORECASE)
+
+
+# Every package prints its own name on the sheet, so the software that produced
+# it can simply be read off rather than guessed.
+_COMP_VENDORS = (
+    ("computax", r"CompuTax"),
+    ("winman", r"Winman"),
+    ("genius", r"Genius\s*(?:Software|Tax)|SAG\s*Infotech"),
+    ("cleartax", r"ClearTax|Clear\s*Tax"),
+    ("taxcloud", r"TaxCloud"),
+    ("saral", r"Saral\s*(?:Tax|Income)"),
+    ("taxmann", r"Taxmann"),
+    ("spectrum", r"\bSpectrum\b|KDK\s*Software"),
+    ("tally", r"Tally\s*Solutions"),
+)
+
+# Sheets from software we have actually held a sample of and checked field by
+# field. Anything else is parsed on a best-effort basis and said to be so.
+_COMP_VENDORS_VERIFIED = frozenset({"computax"})
+
+
+def detect_computation_vendor(text: str):
+    """Which software produced this sheet, or None if the name is not on it."""
+    for slug, pattern in _COMP_VENDORS:
+        if re.search(pattern, text, re.IGNORECASE):
+            return slug
+    return None
+
+
+def _comp_amount(text, label, occurrence=0):
+    """The amount a labelled row reports, taken from the END of that line.
+
+    A computation sheet lays out "<label> ... <amount>" per line, and the label
+    itself often contains digits that are not the figure — "Tax Due (Exemption
+    Limit Rs. 400000)", "Cess (HEC) @ 4.00%", "Total Income [As per Section
+    115BAC]". Anchoring on the last number of the line skips all of those.
+    "Nil" is a real zero, not a missing value.
+    """
+    pattern = label + r"[^\n]*?(?:(-?[0-9][0-9,]*)|(Nil))\s*$"
+    matches = re.findall(pattern, text, re.IGNORECASE | re.MULTILINE)
+    if len(matches) <= occurrence:
+        return None
+    number, nil = matches[occurrence]
+    if nil:
+        return 0.0
+    try:
+        return float(number.replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _comp_field(text, *patterns):
+    for p in patterns:
+        m = re.search(p, text, re.IGNORECASE | re.MULTILINE)
+        if m:
+            return m.group(1).strip()
+    return None
+
+
+# The header is laid out in two columns, so a value on the left shares its line
+# with a labelled field on the right. Cut the right-hand column away.
+_COMP_RIGHT_COL = re.compile(
+    r"\s+(?:Year Ended|Assessment Year|Previous Year|Status|Residential Status|"
+    r"Date of Birth|Gender|Filing Status|A\.O\. Code|Last Year|PAN|Father'?s Name)\b.*$",
+    re.IGNORECASE,
+)
+
+# A continuation line carries the rest of a wrapped value; a line that opens
+# with one of these is the next field instead, not more of the current one.
+_COMP_NEXT_FIELD = re.compile(
+    r"\s*(?:PAN|Status|Gender|Address|A\.O\.|Mob|Tele|Bank|Date of|Residential|"
+    r"Filing|Father|Name of|E-?Mail|Aadhaar|Assessment|Year|Nature|Return)\b",
+    re.IGNORECASE,
+)
+
+
+def _comp_wrapped_field(text, label, stop=None):
+    """A header value that may wrap onto the following line.
+
+    A long jurisdiction runs over two lines ("INCOME TAX OFFICER 2(1)," then
+    "GWALIOR 2 (1)"), and the bank block always does — it breaks mid-clause,
+    leaving "…, Type:" dangling with the account type on the next line. Both
+    were read as missing because the pattern only ever saw one line. A value
+    left hanging on a comma or colon is unfinished, so pull the next line in.
+    """
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(rf"\s*{label}\s+(.+)$", line, re.IGNORECASE)
+        if not m:
+            continue
+        value = _COMP_RIGHT_COL.sub("", m.group(1)).strip()
+        if value.endswith((",", ":")) and i + 1 < len(lines):
+            nxt = _COMP_RIGHT_COL.sub("", lines[i + 1]).strip()
+            if nxt and not _COMP_NEXT_FIELD.match(nxt):
+                value = f"{value} {nxt}".strip()
+        if stop:
+            value = re.sub(stop, "", value).strip()
+        return value.rstrip(",:") or None
+    return None
+
+
+def _comp_loss_head(heading):
+    h = heading.lower()
+    if "house" in h:
+        return "house_property"
+    if "short term" in h:
+        return "short_term_capital_gain"
+    if "long term" in h:
+        return "long_term_capital_gain"
+    if "business" in h or "profession" in h:
+        return "business_profession"
+    return re.sub(r"[^a-z0-9]+", "_", h).strip("_")
+
+
+def _comp_loss_statements(text):
+    """Every brought-forward / set-off / carried-forward loss the sheet reports.
+
+    These decide the form. A carried-forward loss bars ITR-1 outright, whatever
+    the income looks like, and a Form 16 can never show one — so this is exactly
+    the information the computation sheet exists to add. Both sample sheets are
+    ITR-2 for a reason found only here, and for a *different* reason each:
+    ₹4,45,142 of short-term capital loss on one, ₹37,740 of house-property loss
+    carried since AY 2018-19 on the other.
+
+    Which head the loss belongs to therefore has to come from the heading rather
+    than be assumed, because the two sheets sit under different ones and the
+    figures are not interchangeable — a capital loss cannot be set off against
+    house-property income.
+
+    Rows read either as "<AY>(<date>) <bf> <setoff> <cf>" or as a single
+    "Current Year Loss <amount>". The "Total" row is authoritative when present;
+    summing the rows is the fallback.
+    """
+    lines = text.splitlines()
+    statements = []
+    for i, line in enumerate(lines):
+        m = re.match(
+            r"\s*Statement of\s+(.+?)\s+losses\s+Brought\s*/\s*Carried Forward", line, re.I
+        )
+        if not m:
+            continue
+        heading = m.group(1).strip()
+        stmt = {
+            "head": _comp_loss_head(heading),
+            "heading": heading,
+            "brought_forward": None,
+            "set_off": None,
+            "carried_forward": None,
+            "rows": [],
+        }
+        for following in lines[i + 1 : i + 12]:
+            if re.match(r"\s*Assessment Year\b", following, re.I):
+                continue  # column header
+            total = re.match(
+                r"\s*Total\s+(-?[\d,]+)\s+(-?[\d,]+)\s+(-?[\d,]+)\s*$", following, re.I
+            )
+            if total:
+                stmt["brought_forward"] = _to_amount(total.group(1))
+                stmt["set_off"] = _to_amount(total.group(2))
+                stmt["carried_forward"] = _to_amount(total.group(3))
+                break
+            row = re.match(
+                r"\s*(\d{4}-\d{4}\s*\([^)]*\)|Current Year Loss)\s+"
+                r"(-?[\d,]+)(?:\s+(-?[\d,]+)\s+(-?[\d,]+))?\s*$",
+                following,
+                re.I,
+            )
+            if row:
+                period, first, second, third = row.groups()
+                if third is None:
+                    # "Current Year Loss 445142" — one figure, and it is the
+                    # amount carried forward, not an opening balance.
+                    stmt["rows"].append(
+                        {
+                            "period": period.strip(),
+                            "brought_forward": 0.0,
+                            "set_off": 0.0,
+                            "carried_forward": _to_amount(first),
+                        }
+                    )
+                else:
+                    stmt["rows"].append(
+                        {
+                            "period": period.strip(),
+                            "brought_forward": _to_amount(first),
+                            "set_off": _to_amount(second),
+                            "carried_forward": _to_amount(third),
+                        }
+                    )
+                continue
+            if following.strip() and not re.match(r"\s*[\d,]", following):
+                break  # next section
+        if stmt["carried_forward"] is None:
+            for key in ("brought_forward", "set_off", "carried_forward"):
+                stmt[key] = sum(r[key] for r in stmt["rows"])
+        statements.append(stmt)
+    return statements
+
+
+def _to_amount(raw):
+    try:
+        return float(str(raw).replace(",", ""))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _comp_warnings(vendor, income, breakup):
+    """Everything about this extraction the caller should not take on trust.
+
+    A computation sheet has no prescribed format — it is whatever the CA's
+    software prints — so a parser written against one package cannot be assumed
+    to read another's. The failure mode that matters is not an error, it is a
+    half-filled return that looks complete, because these figures go on to be
+    filed. Say plainly when the layout is unverified.
+
+    The arithmetic checks hold whoever printed the sheet: the sheet totals its
+    own figures, so re-adding them catches a misread that no amount of
+    layout-specific pattern matching would notice. A row silently missed shows
+    up here as a total that no longer adds up — which is how the ₹1,02,780
+    "Interest From Other" row was caught.
+    """
+    warnings = []
+    if vendor is None:
+        warnings.append(
+            "Could not identify the software that produced this sheet. The layout "
+            "is unverified — check every figure before filing."
+        )
+    elif vendor not in _COMP_VENDORS_VERIFIED:
+        warnings.append(
+            f"This sheet was produced by {vendor}, which has not been checked "
+            "against a sample. Figures may be missing or misread — verify before filing."
+        )
+
+    def adds_up(parts, total, label):
+        if total is None or any(p is None for p in parts):
+            return
+        if abs(sum(parts) - total) > 1:  # the sheet rounds its own subtotals
+            warnings.append(
+                f"{label} does not reconcile: {sum(parts):,.0f} against a stated "
+                f"{total:,.0f}. A figure was probably misread or a row missed."
+            )
+
+    present = [v for v in breakup.values() if v is not None]
+    if present:
+        adds_up(present, income.get("other_sources"), "Other-sources breakup")
+    adds_up(
+        [
+            income.get("salary") or 0,
+            income.get("capital_gain") or 0,
+            income.get("other_sources") or 0,
+        ],
+        income.get("gross_total_income"),
+        "Gross total income",
+    )
+    if income.get("gross_salary") is not None and income.get("standard_deduction") is not None:
+        adds_up(
+            [income["gross_salary"], -income["standard_deduction"]],
+            income.get("salary"),
+            "Salary after standard deduction",
+        )
+    return warnings
+
+
+def parse_computation_sheet(file_path: str) -> dict:
+    """Extract a practitioner's computation-of-income sheet into structured data."""
+    text = _f16_pdf_text_layer(file_path)
+    extraction_method = "text"
+    if text is None:
+        pages = convert_from_path(file_path, 300)
+        text = "\n".join(pytesseract.image_to_string(pg) for pg in pages)
+        extraction_method = "ocr"
+
+    if not is_computation_sheet(text):
+        raise ValueError(
+            "This does not look like a computation of income. Upload the "
+            "computation sheet produced by your tax software."
+        )
+
+    # ── Identity. Everything here is why the document is worth parsing: a
+    #    Form 16 carries none of DOB, father's name or bank particulars. ──
+    assessee_name = _comp_field(text, r"Name of Assessee\s+(.+?)\s*$")
+    father_name = _comp_field(text, r"Father'?s Name\s+(.+?)\s*$")
+    pan = _comp_field(text, r"PAN\s+([A-Z]{5}[0-9]{4}[A-Z])")
+    dob = _comp_field(text, r"Date of Birth\s+(\d{2}/\d{2}/\d{4})")
+    gender = _comp_field(text, r"Gender\s+(Male|Female|Other)")
+    status = _comp_field(text, r"Status\s+(Individual|HUF)")
+    residential_status = _comp_field(text, r"Residential Status\s+(Resident|Non Resident|Not Ordinarily Resident)")
+    ward = _comp_wrapped_field(text, "Ward")
+    ao_code = _comp_field(text, r"A\.O\. Code\s+([A-Z0-9\-]+)")
+    filing_status = _comp_field(text, r"Filing Status\s+(\w+)")
+    mobile = _comp_field(text, r"Mob[:.]?\s*([6-9]\d{9})")
+    assessment_year = _comp_field(text, r"Assessment Year\s+(\d{4}-\d{2,4})")
+
+    bank_block = _comp_wrapped_field(text, "Bank Name", stop=r"\s*(?:Tele|Phone)\b.*$")
+    bank = {
+        "raw": bank_block,
+        "account_no": _comp_field(text, r"A/C NO[:.]?\s*(\d+)"),
+        "ifsc": _comp_field(text, r"IFSC[:.]?\s*([A-Z]{4}0[A-Z0-9]{6})"),
+        "account_type": _comp_field(text, r"Type[:.]?\s*(\w+)"),
+    }
+
+    # ── Income heads ──
+    salary_income = _comp_amount(text, r"Income from Salary \(Chapter IV ?A\)")
+    gross_salary = _comp_amount(text, r"Gross Salary")
+    standard_deduction = _comp_amount(text, r"Less: Standard Deduction u/?s 16\(ia\)")
+    capital_gain = _comp_amount(text, r"Income from Capital Gain \(Chapter IV ?E\)")
+    stcg = _comp_amount(text, r"Capital Gain as per Details Attached")
+    other_sources = _comp_amount(text, r"Income from Other Sources \(Chapter IV ?F\)")
+    gross_total_income = _comp_amount(text, r"Gross Total Income")
+    total_income = _comp_amount(text, r"^\s*Total Income")
+    round_off = _comp_amount(text, r"Round off u/?s 288 ?A")
+
+    other_sources_breakup = {
+        "savings_bank_interest": _comp_amount(text, r"Interest From Saving Bank A/?c"),
+        "fd_interest": _comp_amount(text, r"Interest on F\.?D\.?R\.?"),
+        # The same row is headed "Parties" on one sheet and "Other" on another.
+        # Missing the variant left the breakup ₹1,02,780 short of its own total.
+        "interest_from_parties": _comp_amount(text, r"Interest From Parties"),
+        "interest_from_other": _comp_amount(text, r"Interest From Other\b"),
+        "dividend": _comp_amount(text, r"Dividend From Shares"),
+    }
+
+    # ── Tax ──
+    tax_due = _comp_amount(text, r"Tax Due")
+    cess = _comp_amount(text, r"Health & Education Cess")
+    tds_tcs_total = _comp_amount(text, r"T\.D\.S\./T\.C\.S")
+    tds_salary = _comp_amount(text, r"(?<!Non-)Salary\(as per Annexure\)")
+    tds_non_salary = _comp_amount(text, r"Non-Salary\(as per Annexure\)")
+    self_assessment_tax = _comp_amount(text, r"Deposit u/?s 140A")
+    tax_payable = _comp_amount(text, r"Tax Payable")
+    # Total only. The 234B/234C breakup shares its lines with the TDS column on
+    # the right, so an end-of-line amount there reads the wrong figure entirely.
+    interest_234 = _comp_amount(text, r"Interest u/?s 234 ?A/B/C")
+    due_date = _comp_field(text, r"Due Date for filing of Return\s+(.+?)\s*$")
+
+    # The losses that make a return ITR-2 and that a Form 16 can never show.
+    loss_statements = _comp_loss_statements(text)
+    carried_forward_loss = (
+        sum(s["carried_forward"] for s in loss_statements) if loss_statements else None
+    )
+    # ITR-1 is barred by a loss brought forward as much as by one carried
+    # forward, so the carried-forward total alone is the wrong test. One sample
+    # sheet proves it: its house-property loss dates from AY 2018-19, so the
+    # eight-year limit expires it this year and it carries forward NIL — yet the
+    # return is still ITR-2, because the loss was brought into the year.
+    has_loss_carry_forward = any(
+        s["brought_forward"] or s["carried_forward"] for s in loss_statements
+    )
+
+    income = {
+        "salary": salary_income,
+        "gross_salary": gross_salary,
+        "standard_deduction": standard_deduction,
+        "capital_gain": capital_gain,
+        "short_term_capital_gain": stcg,
+        "other_sources": other_sources,
+        "other_sources_breakup": other_sources_breakup,
+        "gross_total_income": gross_total_income,
+        "total_income": total_income,
+        "total_income_rounded": round_off,
+    }
+    vendor = detect_computation_vendor(text)
+
+    return {
+        "document_type": "computation_of_income",
+        "extraction_method": extraction_method,
+        "vendor": vendor,
+        "vendor_verified": vendor in _COMP_VENDORS_VERIFIED,
+        "warnings": _comp_warnings(vendor, income, other_sources_breakup),
+        "assessment_year": assessment_year,
+        "assessee_name": assessee_name,
+        "father_name": father_name,
+        "pan": pan,
+        "date_of_birth": dob,
+        "gender": gender,
+        "status": status,
+        "residential_status": residential_status,
+        "ward": ward,
+        "ao_code": ao_code,
+        "filing_status": filing_status,
+        "mobile": mobile,
+        "bank": bank,
+        "income": income,
+        "tax": {
+            "tax_due": tax_due,
+            "health_education_cess": cess,
+            "tds_tcs_total": tds_tcs_total,
+            "tds_salary": tds_salary,
+            "tds_non_salary": tds_non_salary,
+            "self_assessment_tax": self_assessment_tax,
+            "interest_234abc": interest_234,
+            "tax_payable": tax_payable,
+            "due_date": due_date,
+        },
+        "loss_statements": loss_statements,
+        "carried_forward_loss": carried_forward_loss,
+        "has_loss_carry_forward": has_loss_carry_forward,
+        "raw_text": text,
+    }
+
+
 def parse_form16(file_path: str) -> dict:
     """Parse a Form 16 PDF into structured data.
 
@@ -826,6 +1275,18 @@ def parse_form16(file_path: str) -> dict:
          Form 16s that break the table parser.
     Raise a clear error only if BOTH paths fail (or OCR finds nothing usable).
     """
+    # Say so plainly when the document is something else. Uploading a
+    # computation sheet here used to return HTTP 200 with the taxpayer's
+    # ADDRESS in the name field and every money field zero, because the
+    # identity regexes match on shape while the money ones match on Form 16
+    # labels that a computation sheet does not contain.
+    _probe = _f16_pdf_text_layer(file_path)
+    if _probe and is_computation_sheet(_probe):
+        raise ValueError(
+            "This is a computation of income, not a Form 16. Upload the Form 16 "
+            "issued by your employer, or use the computation-sheet import."
+        )
+
     try:
         return parser.parse(file_path, return_output=True)
     except Exception:
