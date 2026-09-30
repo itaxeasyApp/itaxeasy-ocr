@@ -81,6 +81,18 @@ except Exception as e:
     print("Error loading models:", e)
     raise
 
+# Root for every uploaded file, resolved once so it never depends on the process
+# cwd. In Docker this is /app/uploads, bind-mounted from the host (see
+# docker-compose.yml), so uploads land on the server's disk and never in the
+# container's writable layer. Locally (dev_start.sh, cwd api/) it is api/uploads.
+UPLOAD_DIR = os.path.abspath(os.getenv("UPLOAD_DIR", "uploads"))
+
+
+def upload_path(*parts: str) -> str:
+    """Absolute path of a folder under UPLOAD_DIR, e.g. upload_path("pan")."""
+    return os.path.join(UPLOAD_DIR, *parts)
+
+
 def _safe_filename(raw: str) -> str:
     """Build a filesystem-safe name from a client-supplied filename.
 

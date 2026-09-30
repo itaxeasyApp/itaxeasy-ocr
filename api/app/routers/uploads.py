@@ -1,5 +1,5 @@
 from fastapi import APIRouter, File, UploadFile, HTTPException
-from app.utils.helpers import save_file, convert_pdf_pages_to_images, process_image, process_pan_image, parse_form16, parse_tax_document, process_invoice_file,delete_file,process_dl_image,process_bank_stat,pdf_gst_extraction
+from app.utils.helpers import UPLOAD_DIR, upload_path, save_file, convert_pdf_pages_to_images, process_image, process_pan_image, parse_form16, parse_tax_document, process_invoice_file,delete_file,process_dl_image,process_bank_stat,pdf_gst_extraction
 from app.utils.purchase_invoice import parse_purchase_invoice
 from app.utils.billshield_invoice import (
     looks_like_billshield,
@@ -7,7 +7,6 @@ from app.utils.billshield_invoice import (
     reconciles,
 )
 from typing import Dict, List
-import shutil
 import os
 import re
 
@@ -28,7 +27,7 @@ async def process_invoice(file: UploadFile = File(...)):
     
     # Save the uploaded file
     try:
-        file_path = await save_file(file, "uploads/invoice")
+        file_path = await save_file(file, upload_path("invoice"))
         
         # Process the file based on its type (PDF or image)
         result = process_invoice_file(file_path, file.content_type)
@@ -72,7 +71,7 @@ async def process_billshield_invoice(file: UploadFile = File(...)):
     # assignment, so a save_file failure there raises UnboundLocalError instead of a 500.
     file_path = None
     try:
-        file_path = await save_file(file, "uploads/billshield")
+        file_path = await save_file(file, upload_path("billshield"))
 
         text = ""
         if file.content_type == "application/pdf":
@@ -105,7 +104,7 @@ async def process_aadhar(file: UploadFile = File(...)):
     if file.content_type not in ["application/pdf", "image/jpeg", "image/png"]:
         raise HTTPException(status_code=400, detail="Invalid file type. Only PDF or image files are accepted.")
     # Save the uploaded file
-    file_path = await save_file(file, "uploads/aadhar")
+    file_path = await save_file(file, upload_path("aadhar"))
     
     try:
         print(file.content_type)
@@ -114,7 +113,7 @@ async def process_aadhar(file: UploadFile = File(...)):
         # assigned, so a PDF upload always crashed with a NameError).
         if file.content_type == "application/pdf":
             extracted_fields = {}
-            for image_path in convert_pdf_pages_to_images(file_path, "uploads/aadhar"):
+            for image_path in convert_pdf_pages_to_images(file_path, upload_path("aadhar")):
                 page_fields = process_image(image_path)
                 for key, values in page_fields.items():
                     bucket = extracted_fields.setdefault(key, [])
@@ -141,7 +140,7 @@ async def process_pan(file: UploadFile = File(...)):
         raise HTTPException(status_code=400, detail="Invalid file type. Only PDF or image files are accepted.")
     
     # Step 2: Save the uploaded file
-    file_path = await save_file(file, "uploads/pan")
+    file_path = await save_file(file, upload_path("pan"))
     
     try:
         # Step 3: If image, process and extract PAN data
@@ -182,12 +181,7 @@ async def process_pan(file: UploadFile = File(...)):
 @router.post("/parse_form16")
 async def parse_form16_endpoint(file: UploadFile = File(...)) -> dict:
     # Save the uploaded file to the server
-    upload_dir = './uploads/'
-    os.makedirs(upload_dir, exist_ok=True)
-    file_path = os.path.join(upload_dir, file.filename)
-    
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    file_path = await save_file(file, UPLOAD_DIR)
 
     # Parse the Form 16 PDF
     try:
@@ -213,12 +207,7 @@ async def parse_tax_document_endpoint(file: UploadFile = File(...)) -> dict:
     stays the strict endpoint. This one takes either and says in the response
     which it read, so the app can offer a single "upload your document" step.
     """
-    upload_dir = './uploads/'
-    os.makedirs(upload_dir, exist_ok=True)
-    file_path = os.path.join(upload_dir, file.filename)
-
-    with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+    file_path = await save_file(file, UPLOAD_DIR)
 
     try:
         return parse_tax_document(file_path)
@@ -249,7 +238,7 @@ async def process_purchase_invoice(file: UploadFile = File(...)):
 
     file_path = None
     try:
-        file_path = await save_file(file, "uploads/purchase-invoice")
+        file_path = await save_file(file, upload_path("purchase-invoice"))
         result = parse_purchase_invoice(file_path, file.content_type)
         return {"message": "Purchase invoice processed successfully", "data": result}
     except HTTPException:
@@ -273,13 +262,13 @@ async def process_driving_licence(file: UploadFile = File(...)):
     if file.content_type not in ["application/pdf", "image/jpeg", "image/png"]:
         raise HTTPException(status_code=400, detail="Invalid file type. Only PDF or image files are accepted.")
 
-    file_path = await save_file(file, "uploads/driving_licence")
+    file_path = await save_file(file, upload_path("driving_licence"))
     print(file)
     
     try:
         if file.content_type == "application/pdf":
             # Convert the first page of the PDF to an image
-            image_path = convert_pdf_page_to_image(file_path, "uploads/driving_licence", page_number=0)
+            image_path = convert_pdf_page_to_image(file_path, upload_path("driving_licence"), page_number=0)
             extracted_fields = process_dl_image(image_path)
         else:
             extracted_fields = process_dl_image(file_path)
@@ -296,12 +285,7 @@ async def process_driving_licence(file: UploadFile = File(...)):
 async def process_bank_statement(file: UploadFile = File(...)):
     try:
         # Save the uploaded file to a temporary location
-        upload_dir = './uploads/'
-        os.makedirs(upload_dir, exist_ok=True)
-        file_path = os.path.join(upload_dir, file.filename)
-
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        file_path = await save_file(file, UPLOAD_DIR)
 
         # Call the function to process the bank statement
         result = process_bank_stat(file_path,num_rows=3)
@@ -317,13 +301,8 @@ async def process_bank_statement(file: UploadFile = File(...)):
 async def process_gst_route(file: UploadFile = File(...)):
     try:
         # Save the uploaded file to a temporary location
-        upload_dir = './uploads/gst_files/'  # Folder where the files will be saved
-        os.makedirs(upload_dir, exist_ok=True)
-        file_path = os.path.join(upload_dir, file.filename)
-
         # Save the file temporarily
-        with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        file_path = await save_file(file, upload_path("gst_files"))
 
         # Call the process_gst function to process the file
         result = pdf_gst_extraction(file_path)  # Call your process_gst function to process the uploaded file
