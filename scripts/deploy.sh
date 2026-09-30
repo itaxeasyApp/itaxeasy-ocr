@@ -13,9 +13,9 @@
 #
 set -Eeuo pipefail
 
-# Compose service publishes container :8000 on host :9000; nginx (ocr.itaxeasy.com)
-# reverse-proxies to 127.0.0.1:9000. GET /api/ is the app's router root (returns 200).
-HOST_PORT="9000"
+# Compose service publishes container :8000 on host :3004; nginx (ocr.itaxeasy.com)
+# reverse-proxies to 127.0.0.1:3004. GET /api/ is the app's router root (returns 200).
+HOST_PORT="3004"
 HEALTH_URL="http://127.0.0.1:${HOST_PORT}/api/"
 HEALTH_RETRIES=40            # x3s = up to ~120s for the ML deps (torch/yolo) to load
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

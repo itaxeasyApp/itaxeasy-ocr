@@ -3,7 +3,7 @@ services:
     build: .
     container_name: ocr-ocr-api-1
     ports:
-      - "9000:8000"
+      - "3004:8000"
     volumes:
       - ./uploads:/app/uploads
     environment:
