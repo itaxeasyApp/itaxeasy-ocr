@@ -38,3 +38,7 @@ Thumbs.db
 
 # SSL certificates
 *.pem
+
+# Uploaded files live on the host (bind-mounted at runtime), never in the image
+uploads/
+api/uploads/

@@ -4,10 +4,14 @@ services:
     container_name: ocr-ocr-api-1
     ports:
       - "3004:8000"
+    # Uploaded files are stored on the host (server disk), never inside the
+    # container, so they survive rebuilds and redeploys. Defaults to ./uploads
+    # in the checkout; set OCR_UPLOAD_DIR to use another host directory.
     volumes:
-      - ./uploads:/app/uploads
+      - ${OCR_UPLOAD_DIR:-./uploads}:/app/uploads
     environment:
       - PYTHONPATH=/app
+      - UPLOAD_DIR=/app/uploads
     restart: unless-stopped
     # curl is not installed in the slim image, so the old curl-based healthcheck
     # always failed. python + urllib are always present.

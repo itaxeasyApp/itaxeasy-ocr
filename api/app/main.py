@@ -1,10 +1,21 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.routers import uploads
+from app.utils.helpers import UPLOAD_DIR
 import logging
+import os
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# In Docker, uploads must sit on a host bind mount; otherwise they are written to
+# the container's writable layer and lost on every rebuild/redeploy.
+if os.path.exists("/.dockerenv") and not os.path.ismount(UPLOAD_DIR):
+    logger.warning(
+        "UPLOAD_DIR %s is not a host mount -- uploaded files will be stored inside "
+        "the container. Mount a host directory there (see docker-compose.yml).",
+        UPLOAD_DIR,
+    )
 
 app = FastAPI()
 

@@ -32,6 +32,10 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy the application code
 COPY api/ .
 
+# Uploads go to /app/uploads, which docker-compose.yml bind-mounts from the host
+# so files are kept on the server's disk rather than in the container.
+ENV UPLOAD_DIR=/app/uploads
+
 # Create necessary directories
 RUN mkdir -p uploads/aadhar uploads/pan uploads/invoice uploads/driving_licence uploads/gst_files
 
