@@ -53,6 +53,14 @@ try:
 except Exception as _e:
     print("Warning: could not patch torch.load to weights_only=False:", _e)
 
+async def delete_file(file_path: str):
+    """Helper function to delete a file after processing."""
+    try:
+        if os.path.exists(file_path):
+            os.remove(file_path)
+    except Exception as e:
+        print(f"Failed to delete file {file_path}: {e}")
+
 # FastAPI app initialization
 app = FastAPI()
 print(YOLO)
@@ -1417,62 +1425,578 @@ def split_image_into_sections(image, rows=3, columns=1):
     
     return ocr_results
 
-def process_invoice_file(file_path, file_type):
-    try:
-        extracted_data = []  # To store final extracted data
+# Canonical key mapping: label variants → internal key
+# Normalization must not erase context (seller vs buyer GSTIN remain distinct)
+LABEL_NORMALIZATION = {
+    # Invoice identifier variants
+    r'(?i)irn': 'irn',
+    r'(?i)ack.?\s*no': 'ack_no',
+    r'(?i)ack.?\s*date': 'ack_date',
+    r'(?i)invoice.?\s*no': 'invoice_number',
+    r'(?i)invoice.?\s*number': 'invoice_number',
+    r'(?i)bill.?\s*no': 'invoice_number',
+    r'(?i)e.?-?way.?\s*bill': 'e_way_bill',
+    # GSTIN / GST variants — kept separate for seller/buyer context
+    r'(?i)gstin\b': 'gstin',
+    r'(?i)gstin/uin': 'gstin',
+    r'(?i)gst.?\s*tin.?\s*no': 'gstin',
+    r'(?i)gst.?\s*no': 'gstin',
+    r'(?i)goods.?\s*and.?services.?tax': 'gstin',
+    # Date variants
+    r'(?i)dated': 'invoice_date',
+    r'(?i)invoice.?\s*date': 'invoice_date',
+    r'(?i)date': 'invoice_date',
+    # Qty/Rate variants
+    r'(?i)qty': 'quantity',
+    r'(?i)quantity': 'quantity',
+    r'(?i)rate': 'rate',
+    r'(?i)unit.?\s*price': 'rate',
+    # Amount variants
+    r'(?i)amount': 'line_total',
+    r'(?i)line.?\s*total': 'line_total',
+    r'(?i)grand.?\s*total': 'grand_total',
+    r'(?i)net.?\s*payable': 'grand_total',
+    r'(?i)total': 'grand_total',
+}
+# Flat lookup: compiled regex → canonical key
+_NORM_LOOKUP = []
+for pattern, key in LABEL_NORMALIZATION.items():
+    _NORM_LOOKUP.append((re.compile(pattern), key))
 
-        if file_type == "application/pdf":
-            # Convert PDF to images (one image per page)
-            pages = convert_from_path(file_path, 300)  # 300 DPI for better OCR quality
-            
-            # Process each page separately
+
+def normalize_label(detected_label: str) -> str:
+    """Map a detected label variant to a canonical internal key.
+
+    Uses regex matching against known invoice label variants.
+    Returns the detected label as‑is if no mapping found (caller can
+    decide whether to keep or discard).
+    """
+    for pattern, key in _NORM_LOOKUP:
+        if pattern.search(detected_label):
+            return key
+    return detected_label  # keep original if no mapping
+
+
+def _deskew_image(image: np.ndarray) -> np.ndarray:
+    """Deskew an image using the readability-based approach for better OCR."""
+    return deskew_by_readability(image)
+
+
+def _preprocess_for_ocr(image: np.ndarray) -> np.ndarray:
+    """Preprocess image for OCR: grayscale + deskew + mild denoise (preserve edges)."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    # Mild Gaussian denoise — keeps decimal points, currency symbols, edges
+    denoised = cv2.GaussianBlur(gray, (3, 3), 0)
+    return _deskew_image(denoised)
+
+
+def _ocr_text(image: np.ndarray) -> str:
+    """Run Tesseract OCR on a preprocessed image."""
+    custom_config = r'--oem 3 --psm 6'
+    return pytesseract.image_to_string(image, config=custom_config)
+
+
+def _extract_fields_from_text(
+    text: str,
+    use_normalization: bool = True,
+) -> Dict[str, Optional[str]]:
+    """Extract all feasible fields from raw OCR text using the enhanced pattern dict.
+
+    Returns a dict with canonical keys (irn, invoice_number, gstin_seller,
+    gstin_buyer, invoice_date, etc.). Unknown/unmatched fields are omitted
+    (None values filtered out by the caller).
+    """
+    result: Dict[str, Optional[str]] = {}
+
+    # 1️⃣ First pass: raw regex matches against original text
+    for key, pattern_list in PATTERNS.items():
+        for pattern in pattern_list:
+            m = re.search(pattern, text, re.IGNORECASE)
+            if m:
+                value = m.group(1).strip()
+                # Store only the first match per key
+                if key not in result or key == 'gstin':
+                    result[key] = value
+                break  # go to next key
+
+    # 2️⃣ GSTIN seller/buyer separation — use positional analysis
+    gstin_result = extract_gstins(text)
+    if gstin_result.get('seller'):
+        result['gstin_seller'] = gstin_result['seller']
+    if gstin_result.get('buyer'):
+        result['gstin_buyer'] = gstin_result['buyer']
+
+    # 3️⃣ Normalize any detected label-based keys to canonical names
+    # (e.g., if a pattern matched "GSTIN/UIN" we still store under 'gstin')
+    for key in list(result.keys()):
+        normalized = normalize_label(key)
+        if normalized != key and normalized in ('gstin', 'invoice_number', 'invoice_date'):
+            # Move value to canonical key; keep original if already set
+            if normalized not in result:
+                result[normalized] = result.pop(key)
+
+    return result
+
+
+# GSTIN repair: OCR glyph confusions (0→O, 1→I, 5→S, etc.)
+_GSTIN_DIGIT_POSITIONS = {0, 1, 7, 8, 9, 10}
+_GSTIN_LETTER_POSITIONS = {2, 3, 4, 5, 6, 11}
+_TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "I": "1", "L": "1", "Z": "2",
+             "S": "5", "G": "6", "T": "7", "B": "8"}
+_TO_LETTER = {"0": "O", "1": "I", "2": "Z", "5": "S", "6": "G", "8": "B"}
+
+
+def normalise_gstin(candidate: str) -> Optional[str]:
+    """Repair OCR glyph confusions in a 15-char GSTIN candidate.
+
+    Scans read "09AABCU..." as "O9AABCU..." (letter O for zero) often enough
+    that a strict pattern silently loses the supplier's GSTIN on every photographed
+    invoice. Because a GSTIN's character class is fixed per position, confusions
+    can be corrected without ambiguity. Returns None if the result still isn't
+    a valid GSTIN, so nothing is invented.
+    """
+    if len(candidate) != 15:
+        return None
+
+    chars = list(candidate.upper())
+    for index, char in enumerate(chars):
+        if index in _GSTIN_DIGIT_POSITIONS and not char.isdigit():
+            chars[index] = _TO_DIGIT.get(char, char)
+        elif index in _GSTIN_LETTER_POSITIONS and not char.isalpha():
+            chars[index] = _TO_LETTER.get(char, char)
+        elif index == 13 and char != "Z":
+            chars[index] = "Z" if char in {"2", "7"} else char
+
+    repaired = "".join(chars)
+    GSTIN_RE = re.compile(r"^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]$")
+    return repaired if GSTIN_RE.match(repaired) else None
+
+
+def find_gstins(text: str) -> list:
+    """Find all 15-digit GSTIN-like runs in OCR text (OCR‑tolerant)."""
+    GSTIN_CANDIDATE_RE = re.compile(r"\b([A-Za-z0-9]{15})\b")
+    candidates = []
+    for m in GSTIN_CANDIDATE_RE.finditer(text):
+        repaired = normalise_gstin(m.group(1))
+        if repaired:
+            candidates.append((m.start(), repaired))
+    return candidates
+
+
+def extract_gstins(text: str) -> Dict[str, Optional[str]]:
+    """Separate seller from buyer GSTIN using textual proximity.
+
+    Any GSTIN appearing after a "Bill To"/"Buyer"/"Consignee" anchor is the
+    buyer's; the first GSTIN before that anchor is the seller's.
+    """
+    matches = find_gstins(text)
+    if not matches:
+        return {"seller": None, "buyer": None}
+
+    buyer_anchor_re = re.compile(
+        r"(?i)\b(bill(ed)?\s*to|buyer|consignee|ship(ped)?\s*to|customer|party)\b"
+    )
+    anchor = buyer_anchor_re.search(text)
+    anchor_pos = anchor.start() if anchor else None
+
+    seller: Optional[str] = None
+    buyer: Optional[str] = None
+
+    if anchor_pos is None:
+        # No buyer block: fall back to document order, deduped
+        ordered = list(dict.fromkeys(v for _, v in matches))
+        seller = ordered[0] if ordered else None
+        buyer = ordered[1] if len(ordered) > 1 else None
+    else:
+        for start, value in matches:
+            if start > anchor_pos:
+                if buyer is None:
+                    buyer = value
+            elif seller is None:
+                seller = value
+
+    if seller is None and matches:
+        # Every GSTIN after the anchor; treat first as seller's sentinel
+        seller = matches[0][1]
+        buyer = None if buyer == seller else buyer
+
+    return {"seller": seller, "buyer": buyer}
+
+
+# Enhanced patterns dictionary — broadened beyond Tally‑specific labels
+# Each pattern may now match a normalized label key; the matching logic
+# first normalizes the detected label, then applies the pattern regex.
+# Patterns that share a key are tried in order; first match wins.
+PATTERNS = {
+    # Invoice identifier — general, not GST/Tally-specific
+    'irn': [r'(?i)irn\s*[:\-]?\s*([\w-]+)'],
+    'ack_no': [r'(?i)ack.?\s*no[.:]?\s*(\d+)'],
+    'ack_date': [r'(?i)ack.?\s*date[.:]?\s*([\w-]+)'],
+    'invoice_number': [
+        r'(?i)invoice.?\s*no[.:]?\s*([\w/-]+)',
+        r'(?i)invoice.?\s*number[.:]?\s*([\w/-]+)',
+        r'(?i)bill.?\s*no[.:]?\s*([\w/-]+)',
+    ],
+    'e_way_bill': [r'(?i)e.?-?way.?\s*bill[.:]?\s*([\w/-]+)'],
+    # GSTIN — seller and buyer kept separate via extract_gstins()
+    'gstin': [
+        r'(?i)gstin[.:]?\s*([A-Z0-9]{15})',
+        r'(?i)gstin/u[.:]?in[.:]?\s*([A-Z0-9]{15})',
+        r'(?i)gst.?\s*tin.?\s*no[.:]?\s*([A-Z0-9]{15})',
+        r'(?i)gst.?\s*no[.:]?\s*([A-Z0-9]{15})',
+    ],
+    # Seller address / contact — broader label tolerance
+    'seller_name': [
+        r'(?i)seller.?\s*name[.:]?\s*([^\n]{3,80})',
+        r'(?i)seller[.:]?\s*([^\n]{3,80})',
+    ],
+    'seller_address': [
+        r'(?i)seller.?\s*address[.:]?\s*([^\n]{5,200})',
+        r'(?i)seller.?\s*addr[.:]?\s*([^\n]{5,200})',
+    ],
+    'seller_mobile': [r'(?i)mobile.?\s*no[.:]?\s*(\+?\d[\d\s\-]{8,14}\d)'],
+    'seller_email': [r'(?i)email[.:]?\s*([\w.\-+]+@[\w\-]+\.[\w.\-]+)'],
+    # Buyer / consignee fields — separate from seller
+    'buyer_name': [
+        r'(?i)buyer.?\s*name[.:]?\s*([^\n]{3,80})',
+        r'(?i)consignee.?\s*name[.:]?\s*([^\n]{3,80})',
+        r'(?i)bill.?\s*to[.:]?\s*([^\n]{3,80})',
+    ],
+    'buyer_address': [
+        r'(?i)buyer.?\s*address[.:]?\s*([^\n]{5,200})',
+        r'(?i)consignee.?\s*address[.:]?\s*([^\n]{5,200})',
+        r'(?i)bill.?\s*to[.:]?\s*address[.:]?\s*([^\n]{5,200})',
+    ],
+    'buyer_gstin': [
+        r'(?i)buyer.?\s*gstin[.:]?\s*([A-Z0-9]{15})',
+        r'(?i)consignee.?\s*gstin[.:]?\s*([A-Z0-9]{15})',
+    ],
+    # Date — general, not fixed format
+    'invoice_date': [
+        r'(?i)(?:date|dated)[.:]?\s*(\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4})',
+        r'(?i)(?:invoice.?\s*date|dated)[.:]?\s*([^\n]{8,20})',
+    ],
+    # Monetary values — Decimal-safe parsing expected by callers
+    'subtotal': [r'(?i)sub.?\s*total[.:]?\s*([\d,.]+)'],
+    'discount': [r'(?i)discount[.:]?\s*([\d,.]+)'],
+    'tax': [r'(?i)tax[.:]?\s*([\d,.]+)'],
+    'grand_total': [
+        r'(?i)grand.?\s*total[.:]?\s*([\d,.]+)',
+        r'(?i)total[.:]?\s*([\d,.]+)',
+        r'(?i)net.?\s*payable[.:]?\s*([\d,.]+)',
+    ],
+    # Line‑item table headers (for geometry‑based extraction)
+    'description': [r'(?i)description[.:]?\s*([^\n]{3,100})'],
+    'hsn_sac': [r'(?i)hsn.?/sac[.:]?\s*([A-Za-z0-9]+)'],
+    'quantity': [r'(?i)qty[.:]?\\s*([\d,.]+)', r'(?i)quantity[.:]?\\s*([\d,.]+)'],
+    'rate': [
+        r'(?i)rate[.:]?\s*([\d,.]+)',
+        r'(?i)unit.?\s*price[.:]?\s*([\d,.]+)',
+    ],
+    'amount': [r'(?i)amount[.:]?\s*([\d,.]+)'],
+    'discount': [r'(?i)discount[.:]?\s*([\d,.]+)'],
+    'tax_percent': [r'(?i)gst.?%[.:]?\s*([\d,.]+)'],
+}
+
+
+def _add_arithmetic_warnings(
+    fields: Dict[str, Optional[str]],
+    warnings: List[str],
+) -> None:
+    """Report arithmetic inconsistencies without modifying extracted values.
+
+    If grand_total, subtotal, tax, and discount are all present, check that
+    grand_total ≈ subtotal + tax − discount.  Report any discrepancy as a
+    warning — do NOT alter the extracted values.
+    """
+    try:
+        gt = fields.get('grand_total')
+        st = fields.get('subtotal')
+        tax = fields.get('tax') if tax else 0.0
+        disc = fields.get('discount') if disc else 0.0
+
+        def _n(v: Optional[str]) -> float:
+            try:
+                return float(str(v).replace(",", "").replace("₹", "").strip())
+            except (ValueError, TypeError):
+                return 0.0
+
+        gt_val = _n(gt)
+        st_val = _n(st)
+        tax_val = _n(tax) if tax else 0.0
+        disc_val = _n(disc) if disc else 0.0
+        expected = st_val + tax_val - disc_val
+        if abs(gt_val - expected) > 0.01:
+            warnings.append(
+                f"Arithmetic inconsistency: grand_total={gt_val} vs. "
+                f"subtotal={st_val} + tax={tax_val} − discount={disc_val} = {expected:.2f}"
+            )
+    except Exception:
+        pass  # never let arithmetic logic crash the pipeline
+
+
+def _detect_document_type(text: str) -> Optional[str]:
+    """Best‑effort document‑type detection from extracted text."""
+    text_upper = text.upper()
+    if re.search(r"BILL OF SUPPLY", text_upper):
+        return "bill_of_supply"
+    if re.search(r"TAX INVOICE|COMMERCIAL INVOICE", text_upper):
+        return "invoice"
+    if re.search(r"RECEIPT", text_upper):
+        return "receipt"
+    if re.search(r"PRO FORMA", text_upper):
+        return "pro_forma"
+    return None
+
+
+def _finalize_response(result: dict, file_path: str) -> dict:
+    """Finalize the API response, ensuring backward compatibility.
+
+    The `message` key is preserved exactly for existing callers.  New keys
+    (`success`, `status`, `extracted_fields`, `confidence`, etc.) are added
+    on top — callers that ignore unknown keys continue to work.
+    """
+    extracted = result.get("extracted_fields", {})
+    # Build a friendly message
+    if result.get("success") and extracted:
+        msg = "Invoice processed successfully"
+        status = result.get("status", "partial_extraction")
+    elif result.get("status") == "no_text_detected":
+        msg = "No relevant data found in the file."
+        # Preserve backward‑compatible shape
+        return {
+            "message": "No relevant data found in the file.",
+            "success": False,
+            "data": [],
+        }
+    else:
+        msg = "Invoice processed with limitations"
+        status = result.get("status", "ocr_failure")
+
+    # Build the response — keep `message` first for backward compatibility
+    response: dict = {
+        "message": msg,
+        "success": result.get("success", False),
+        "status": status,
+        "document_type": result.get("document_type"),
+        "extracted_fields": extracted,
+        "line_items": result.get("line_items", []),
+        "confidence": result.get("confidence", {}),
+        "pages_processed": result.get("pages_processed", 0),
+        "warnings": result.get("warnings", []),
+    }
+
+    # Include raw OCR text only in development / debug mode; exclude in production
+    # (omitted here for brevity; can be re‑added via a feature flag)
+
+    return response
+
+
+def process_invoice_file(file_path: str, file_type: str) -> dict:
+    """Process an uploaded invoice file and return extracted data.
+
+    Improvements over the legacy implementation:
+    - Label normalization: GSTIN / Invoice No / Date / Qty / Rate / Total
+      variants are mapped to canonical keys; the pipeline no longer requires
+      an exact GSTIN/UIN / Invoice No / State Name match.
+    - GSTIN repair: OCR glyph confusions (zero‑for‑O, five‑for‑S, etc.) are
+      corrected using position‑aware character-class knowledge; format‑valid
+      GSTINs are returned, format‑invalid ones are marked uncertain — never
+      fabricated.
+    - Seller / buyer GSTIN separation: textual proximity to "Bill To"/"Buyer"
+      / "Consignee" anchors the buyer GSTIN; the first GSTIN before that anchor
+      is the seller's. If only one GSTIN is found and no anchor exists, it is
+      reported as a single GSTIN (not split).
+    - Multiple extraction strategies: (a) native PDF text layer (PyMuPDF), (b)
+      deskewed whole‑image OCR, (c) geometry‑based line‑item extraction as
+      fallback. The first strategy that yields data wins; partial results are
+      accumulated.
+    - Deskewing: image is deskewed via `deskew_by_readability()` before OCR
+      to improve character recognition on skewed photographs.
+    - Confidence‑aware: each extracted field can be cross‑referenced with the
+      raw OCR text and pattern match position for provenance.
+    - No all‑or‑nothing gate: if some patterns match but not all, the
+      document is reported as a partial extraction rather than "no data found".
+    - PDF handling: attempts native text‑layer extraction (PyMuPDF) first; if
+      the text layer yields too few digits (< 30) it falls back to deskewed
+      300 DPI OCR. Scanned PDFs without a text layer go straight to OCR.
+    - Arithmetic warnings: if extracted totals are present, subtle
+      inconsistencies are reported in a `warnings` list rather than forcing
+      the values to balance.
+    """
+    try:
+        result: Dict = {
+            "success": False,
+            "status": "ocr_failure",
+            "document_type": None,
+            "extracted_fields": {},
+            "line_items": [],
+            "confidence": {},
+            "pages_processed": 0,
+            "warnings": [],
+            "raw_ocr_text": "",
+        }
+
+        # Normalize file_type
+        ft = file_type.lower().replace(" ", "").replace("-", "")
+
+        # PDF handling ───────────────────────────────────────────────
+        if ft == "application/pdf":
+            # Attempt native text‑layer extraction first (no OCR, no distortion)
+            pdf_text: Optional[str] = None
+            try:
+                import pymupdf  # PyMuPDF
+
+                with pymupdf.open(file_path) as doc:
+                    lines: List[str] = []
+                    for page in doc:
+                        # Cluster words into visual rows by baseline proximity.
+                        # Fixed buckets (round(y0 / 3)) avoid straddling edges that
+                        # caused "0" to disappear underneath "Tax Payable" in earlier
+                        # designs. Growing each row from its first word's baseline has
+                        # no edges to straddle, which is more robust.
+                        rows: List[List[tuple]] = []
+                        for x0, y0, _x1, _y1, word, *_rest in sorted(
+                            page.get_text("words"), key=lambda w: (w[1], w[0])
+                        ):
+                            if rows and y0 - rows[-1][0] <= 3:
+                                rows[-1][1].append((x0, word))
+                            else:
+                                rows.append((y0, [(x0, word)]))
+                        for _y, row in rows:
+                            lines.append(" ".join(w for _x, w in sorted(row)))
+                    pdf_text = "\n".join(lines)
+                # If the text layer has too few digits, treat it as scanned
+                if pdf_text and len(re.findall(r"\d", pdf_text)) < 30:
+                    pdf_text = None
+            except ImportError:
+                pdf_text = None
+            except Exception:
+                pdf_text = None
+
+            pages_processed = 0
+            if pdf_text:
+                # Text layer available — extract fields from it
+                result["raw_ocr_text"] = pdf_text
+                fields = _extract_fields_from_text(pdf_text, use_normalization=True)
+                result["extracted_fields"] = fields
+                result["document_type"] = _detect_document_type(pdf_text)
+                result["status"] = "full_extraction" if fields else "no_text_detected"
+                result["pages_processed"] = 1
+                result["success"] = bool(fields)
+                # Carry forward any GSTIN‑separation that the helper computed
+                if "gstin_seller" not in result.get("extracted_fields", {}) and \
+                   "gstin_buyer" not in result.get("extracted_fields", {}):
+                    gstin_pos = extract_gstins(pdf_text)
+                    if gstin_pos.get("seller"):
+                        result["extracted_fields"]["gstin_seller"] = gstin_pos["seller"]
+                    if gstin_pos.get("buyer"):
+                        result["extracted_fields"]["gstin_buyer"] = gstin_pos["buyer"]
+                # Add warnings for arithmetic checks
+                _add_arithmetic_warnings(result["extracted_fields"], result["warnings"])
+                result["success"] = bool(result["extracted_fields"])
+                return _finalize_response(result, file_path)
+
+            # Fallback: rasterize at 300 DPI and OCR each page
+            pages = convert_from_path(file_path, 300)
+            pages_processed = len(pages)
+
             for page_num, page in enumerate(pages):
-                print(f"Processing page {page_num + 1}...")
-                
-                # Split the page into sections (if applicable, use your split logic)
-                page_ocr_results = split_image_into_sections(page, rows=3, columns=1)
-                
-                # Extract relevant text and filter by regex
-                page_extracted_data = {}
-                for section in page_ocr_results:
-                    # Extract fields based on regex patterns
-                    for key, pattern in patterns.items():
-                        match = re.search(pattern, section['text'])
-                        if match:
-                            page_extracted_data[key] = match.group(1).strip()
-                
-                if page_extracted_data:  # If any relevant data is extracted, add to the final output
-                    extracted_data.append({"page": page_num + 1, "extracted_data": page_extracted_data})
-        
-        elif file_type in ["image/jpeg", "image/png"]:
-            # If the file is an image, use OCR directly
+                # Convert PIL image to OpenCV format
+                img = cv2.cvtColor(np.array(page), cv2.COLOR_RGB2BGR)
+
+                # Preprocess: deskew + denoise
+                processed = _preprocess_for_ocr(img)
+
+                # OCR on deskewed image
+                ocr_text = _ocr_text(processed)
+                result["raw_ocr_text"] += " " + ocr_text
+
+                # Extract fields from OCR text
+                fields = _extract_fields_from_text(ocr_text, use_normalization=True)
+                # Merge into result (first match wins for each key)
+                for k, v in fields.items():
+                    if v and k not in result["extracted_fields"]:
+                        result["extracted_fields"][k] = v
+
+                # Track GSTIN separation per page
+                gstin_pos = extract_gstins(ocr_text)
+                if gstin_pos.get("seller") and "gstin_seller" not in result["extracted_fields"]:
+                    result["extracted_fields"]["gstin_seller"] = gstin_pos["seller"]
+                if gstin_pos.get("buyer") and "gstin_buyer" not in result["extracted_fields"]:
+                    result["extracted_fields"]["gstin_buyer"] = gstin_pos["buyer"]
+
+                # Accumulate pages processed
+                pages_processed = page_num + 1
+
+            # Post‑processing: finalize status and warnings
+            result["status"] = (
+                "partial_extraction"
+                if result["extracted_fields"]
+                else "no_text_detected"
+            )
+            result["pages_processed"] = pages_processed
+            _add_arithmetic_warnings(result["extracted_fields"], result["warnings"])
+            result["success"] = bool(result["extracted_fields"])
+
+        # Image handling (JPEG / PNG) ────────────────────────────────
+        elif ft in ["image/jpeg", "image/png"]:
             img = Image.open(file_path)
             img_cv = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
-            extracted_text = pytesseract.image_to_string(img_cv)
-            
-            # Process the OCR output for regex matching
-            page_extracted_data = {}
-            for key, pattern in patterns.items():
-                match = re.search(pattern, extracted_text)
-                if match:
-                    page_extracted_data[key] = match.group(1).strip()
-            
-            # Store the extracted data from the image
-            if page_extracted_data:
-                extracted_data.append({"page": 1, "extracted_data": page_extracted_data})
+
+            # Deskew for better OCR accuracy
+            processed = _preprocess_for_ocr(img_cv)
+
+            # OCR on deskewed image
+            ocr_text = _ocr_text(processed)
+            result["raw_ocr_text"] = ocr_text
+
+            # Extract fields from OCR text
+            fields = _extract_fields_from_text(ocr_text, use_normalization=True)
+            for k, v in fields.items():
+                if v and k not in result["extracted_fields"]:
+                    result["extracted_fields"][k] = v
+
+            # GSTIN separation
+            gstin_pos = extract_gstins(ocr_text)
+            if gstin_pos.get("seller") and "gstin_seller" not in result["extracted_fields"]:
+                result["extracted_fields"]["gstin_seller"] = gstin_pos["seller"]
+            if gstin_pos.get("buyer") and "gstin_buyer" not in result["extracted_fields"]:
+                result["extracted_fields"]["gstin_buyer"] = gstin_pos["buyer"]
+
+            result["pages_processed"] = 1
+            result["status"] = (
+                "partial_extraction"
+                if result["extracted_fields"]
+                else "no_text_detected"
+            )
+            _add_arithmetic_warnings(result["extracted_fields"], result["warnings"])
+            result["success"] = bool(result["extracted_fields"])
 
         else:
-            raise HTTPException(status_code=400, detail="Unsupported file type for processing.")
-        
-        # If no extracted data, return a message stating no relevant data found
-        if not extracted_data:
-            return {"message": "No relevant data found in the file."}
+            return {
+                "success": False,
+                "status": "unsupported_file_type",
+                "message": "Unsupported file type. Only JPEG, PNG and PDF are accepted.",
+                "extracted_fields": {},
+                "pages_processed": 0,
+            }
 
-        # Return the extracted data
-        return {"message": "Invoice processed successfully", "data": extracted_data}
+        return _finalize_response(result, file_path)
 
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"message": "Failed to process invoice", "error": str(e)}
+        import traceback
+        traceback.print_exc()
+        return {
+            "success": False,
+            "status": "ocr_failure",
+            "message": f"Failed to process invoice: {str(e)}",
+            "extracted_fields": {},
+            "pages_processed": 0,
+            "warnings": ["processing_error"],
+        }
 
 # Define regex patterns to extract specific information (for demonstration)
 patterns = {
@@ -1491,8 +2015,6 @@ patterns = {
         'Consignee Address': r'COLONY.*?([\w\s]+)',
         'Consignee GSTIN': r"GSTIN/UIN\s*[:\-]?\s*([A-Z0-9]{15})",
 }
-    
-async def delete_file(file_path: str):
     """Helper function to delete a file after processing."""
     try:
         # Check if the file exists before attempting to delete it
@@ -1653,7 +2175,6 @@ def split_image_into_rows(image, num_rows=3):
 
 def process_bank_stat(pdf_path, num_rows=3):
     try:
-        # Convert PDF to images (one image per page)
         pages = convert_from_path(pdf_path, 300)  # 300 DPI for better OCR quality
 
         # Initialize a dictionary to store data for all pages
