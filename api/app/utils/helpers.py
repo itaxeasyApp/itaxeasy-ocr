@@ -1,7 +1,7 @@
 import aiofiles
 from pdf2image import convert_from_path
 from fastapi import HTTPException, FastAPI, UploadFile, File
-from typing import List, Dict
+from typing import List, Dict, Optional
 import os
 import cv2
 import pytesseract
