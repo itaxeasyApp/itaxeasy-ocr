@@ -2015,16 +2015,6 @@ patterns = {
         'Consignee Address': r'COLONY.*?([\w\s]+)',
         'Consignee GSTIN': r"GSTIN/UIN\s*[:\-]?\s*([A-Z0-9]{15})",
 }
-    """Helper function to delete a file after processing."""
-    try:
-        # Check if the file exists before attempting to delete it
-        if os.path.exists(file_path):
-            os.remove(file_path)
-        else:
-            print(f"File not found: {file_path}")
-    except Exception as e:
-        print(f"Error deleting file {file_path}: {e}")
-
 def process_dl_image(file_path):
     """
     Process a driving license image file, perform OCR, and extract data from detected regions.
